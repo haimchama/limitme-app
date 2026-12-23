@@ -18,22 +18,43 @@ export function formatAmount(agorot) {
 // Positive is always good news: spent less than planned, or earned more.
 export function difference(entry) {
   if (entry.actual === null) return null;
-  const gap = (entry.planned ?? 0) - entry.actual;
+  const gap = (entry.planned ?? 0) + (entry.carried ?? 0) - entry.actual;
   return entry.kind === 'income' ? 0 - gap : gap;
 }
 
-export function totals(entries) {
+const monthIndex = (month) => Number(month.slice(0, 4)) * 12 + Number(month.slice(5));
+
+// How much to put aside in this fund in `month`. Past months are not planned.
+export function fundPlan(fund, month, today) {
+  const missing = fund.target - fund.earlier;
+  if (fund.closed || month < today || missing <= 0) return 0;
+  if (fund.monthly) return Math.min(fund.monthly, missing);
+  if (!fund.due) return 0;
+  const months = Math.max(1, monthIndex(fund.due) - monthIndex(month) + 1);
+  return Math.min(missing, Math.ceil(missing / months / 100) * 100);
+}
+
+export function totals(entries, funds = [], month = '', today = '') {
   const sum = (rows, pick) => rows.reduce((n, row) => n + (pick(row) ?? 0), 0);
   const group = (rows) => ({
     planned: sum(rows, (r) => r.planned),
     actual: sum(rows, (r) => r.actual),
     // What the month should end at: the real amount where known, else the plan.
-    expected: sum(rows, (r) => r.actual ?? r.planned),
+    expected: sum(rows, (r) => r.actual ?? (r.planned ?? 0) + (r.carried ?? 0)),
     difference: sum(rows, difference),
     open: rows.filter((r) => r.actual === null && r.planned).length,
   });
   const by = Object.fromEntries(['income', 'fixed', 'variable'].map((k) => [k, group(entries.filter((e) => e.kind === k))]));
-  const balance = (field) => by.income[field] - by.fixed[field] - by.variable[field];
+  const carried = sum(entries, (e) => e.carried);
+  const aside = { planned: 0, actual: 0, expected: 0 };
+  for (const fund of funds) {
+    const plan = fundPlan(fund, month, today);
+    aside.planned += plan;
+    aside.actual += fund.net;
+    aside.expected += fund.net + Math.max(0, plan - fund.deposited);
+  }
+  // Money carried from last month is only added where the spending it covers is counted.
+  const balance = (field) => by.income[field] - by.fixed[field] - by.variable[field] - aside[field] + (field === 'planned' ? 0 : carried);
   const paid = new Map();
   const methods = new Map();
   for (const e of entries) {
@@ -47,6 +68,8 @@ export function totals(entries) {
     open: by.income.open + by.fixed.open + by.variable.open,
     paid,
     methods,
+    carried,
+    aside,
   };
 }
 
@@ -57,3 +80,15 @@ const csvCell = (value) => {
   return `"${safe.replace(/"/g, '""')}"`;
 };
 export const toCsv = (rows) => `\ufeff${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
+
+// What can still be spent from today until Saturday, spreading what is left of
+// the month evenly over its remaining days.
+export function weekBudget(sums, goal, now) {
+  const daysLeft = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate() - now.getDate() + 1;
+  const days = Math.min(7 - now.getDay(), daysLeft);
+  const planned = sums.variable.planned > 0;
+  const left = (planned
+    ? sums.variable.planned
+    : sums.income.expected - sums.fixed.expected - sums.aside.expected - (goal ?? 0)) + sums.carried - sums.variable.actual;
+  return { left, days, daysLeft, planned, amount: left > 0 ? Math.floor((left / daysLeft) * days / 100) * 100 : 0 };
+}

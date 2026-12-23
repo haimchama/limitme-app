@@ -1,4 +1,5 @@
-import { parseAmount, formatAmount, difference, totals, toCsv } from './money.js';
+import { parseAmount, formatAmount, difference, totals, toCsv, fundPlan, weekBudget } from './money.js';
+import { readStatement } from './statement.js';
 
 const app = document.getElementById('app');
 const toastBox = document.getElementById('toast');
@@ -121,11 +122,11 @@ async function load({ background = false } = {}) {
   const seen = edits;
   try {
     const fresh = await api(`state?month=${wanted}`);
-    if (view !== 'month' || wanted !== month || seen !== edits || pending || failed) return;
+    if (view === 'year' || wanted !== month || seen !== edits || pending || failed) return;
     if (background && (isEditing() || document.querySelector('dialog[open]'))) return;
     if (background && JSON.stringify(fresh) === JSON.stringify(state)) return;
     state = fresh;
-    renderMonth();
+    render();
   } catch (error) {
     if (error.status === 401) return showLogin();
     if (!background) toast(error.message, { label: 'ניסיון נוסף', run: () => load() }, true);
@@ -139,8 +140,8 @@ setInterval(sync, 15000);
 document.addEventListener('visibilitychange', sync);
 window.addEventListener('beforeunload', (event) => { if (pending || failed) event.preventDefault(); });
 
-async function goTo(next) {
-  view = 'month';
+async function goTo(next, to = 'month') {
+  view = to;
   if (failed) return toast('יש שינויים שלא נשמרו', { label: 'ניסיון נוסף', run: retryAll }, true);
   month = next;
   edits++;
@@ -155,6 +156,8 @@ function topBar(name, nav) {
     el('h1', {}, 'הוצאות הבית'),
     el('nav', { className: 'tabs', 'aria-label': 'תצוגה' },
       tab('month', 'חודש', () => goTo(month)),
+      tab('bills', 'חיובים', () => goTo(month, 'bills')),
+      tab('funds', 'קופות', () => goTo(month, 'funds')),
       tab('year', 'שנה', () => loadYear(month.slice(0, 4)))),
     el('button', { type: 'button', className: 'account', onclick: showSettings }, `הגדרות · ${name}`),
     nav);
@@ -166,20 +169,30 @@ const stepper = (label, previous, next, extra) => el('nav', { className: 'months
   el('button', { type: 'button', ariaLabel: 'הבא', onclick: next }, '←'),
   extra);
 
-function renderMonth() {
+function monthBar() {
   const me = state.users.find((u) => u.id === state.me);
+  return topBar(me.name, stepper(monthName(month), () => goTo(shiftMonth(month, -1), view), () => goTo(shiftMonth(month, 1), view),
+    month === thisMonth() ? null
+      : el('button', { type: 'button', className: 'today', onclick: () => goTo(thisMonth(), view) }, 'לחודש הנוכחי')));
+}
+
+function render() {
+  if (view === 'bills') renderBills(); else if (view === 'funds') renderFunds(); else renderMonth();
+}
+
+function renderMonth() {
   const empty = !state.entries.length;
   document.title = `הוצאות הבית · ${monthName(month)}`;
   app.className = 'month';
   app.replaceChildren(
-    topBar(me.name, stepper(monthName(month), () => goTo(shiftMonth(month, -1)), () => goTo(shiftMonth(month, 1)),
-      month === thisMonth() ? null
-        : el('button', { type: 'button', className: 'today', onclick: () => goTo(thisMonth()) }, 'לחודש הנוכחי'))),
+    monthBar(),
     el('section', { id: 'summary', 'aria-label': 'סיכום החודש' }),
     ...(empty && state.previous ? [copyOffer()] : []),
-    ...(empty ? [] : [filterBar()]),
+    el('div', { className: 'tools' },
+      ...(empty ? [] : [filterBar()]),
+      el('button', { type: 'button', className: 'plain', onclick: showImport }, 'טעינת פירוט אשראי')),
     ...Object.keys(SECTIONS).map(renderSection),
-    el('p', { className: 'tip' }, 'אפשר לכתוב תרגיל בתא סכום, למשל 350+120. הסימן ✓ ממלא בפועל את הסכום שתוכנן.'),
+    el('p', { className: 'tip' }, 'אפשר לכתוב תרגיל בתא סכום, למשל 350+120. הסימן ✓ ממלא בפועל את הסכום שתוכנן, והסימן ↪ מעביר את מה שנשאר בשורה לחודש הבא.'),
   );
   refreshTotals();
   applyFilter();
@@ -214,6 +227,265 @@ const ORDER = {
   name: (a, b) => (!a.name - !b.name) || a.name.localeCompare(b.name, 'he'),
   amount: (a, b) => (b.actual ?? b.planned ?? 0) - (a.actual ?? a.planned ?? 0),
 };
+
+// ---------- charges by day ----------
+
+function renderBills() {
+  document.title = `לוח חיובים · ${monthName(month)}`;
+  app.className = 'month';
+  const bills = state.entries.filter((e) => e.kind === 'fixed').sort((a, b) => (a.day ?? 99) - (b.day ?? 99));
+  const lastDay = new Date(Number(month.slice(0, 4)), Number(month.slice(5)), 0).getDate();
+  const today = month === thisMonth() ? new Date().getDate() : month < thisMonth() ? 99 : 0;
+  // A charge set for the 31st lands on the last day of a shorter month.
+  const dayOf = (e) => Math.min(e.day, lastDay);
+  const cost = (e) => e.actual ?? e.planned ?? 0;
+  const ahead = bills.filter((e) => e.day && dayOf(e) >= today && e.actual === null).reduce((n, e) => n + cost(e), 0);
+
+  const status = (e) => {
+    if (e.actual !== null) return 'שולם';
+    if (!e.day) return 'חסר יום';
+    if (today === 0) return '';
+    const days = dayOf(e) - today;
+    if (days < 0) return 'עבר, ועוד לא סומן';
+    return days === 0 ? 'היום' : days === 1 ? 'מחר' : `בעוד ${days} ימים`;
+  };
+  const row = (e) => {
+    const day = el('input', {
+      type: 'text', inputMode: 'numeric', className: 'day', value: e.day ?? '', placeholder: 'יום', maxLength: 2,
+      ariaLabel: `יום החיוב בחודש, ${e.name || 'ללא שם'}`, autocomplete: 'off',
+      onchange: async () => {
+        const value = day.value.trim() === '' ? null : Number(day.value);
+        const valid = value === null || (Number.isInteger(value) && value >= 1 && value <= 31);
+        day.setAttribute('aria-invalid', String(!valid));
+        if (!valid) { toast('יום בחודש הוא מספר בין 1 ל־31'); return; }
+        e.day = value;
+        await save(() => api(`entries/${e.id}`, 'PATCH', { day: value }));
+        if (view === 'bills' && !isEditing()) renderBills();
+      },
+    });
+    return el('li', { className: e.actual !== null ? 'paid' : '' }, day,
+      el('span', { className: 'bill-name' }, e.name || 'ללא שם', el('small', {}, METHODS[e.method])),
+      el('span', { className: 'bill-status' }, status(e)),
+      el('strong', {}, shekels(cost(e))));
+  };
+
+  app.replaceChildren(
+    monthBar(),
+    el('section', { className: 'year-total' },
+      el('h2', {}, bills.length ? `עוד צפויים לרדת ${shekels(ahead)}` : 'אין הוצאות קבועות בחודש הזה'),
+      el('p', {}, bills.length ? 'כתבו ליד כל הוצאה את היום בחודש שבו היא יורדת. היום נשמר גם כשמעתיקים לחודש הבא.'
+        : 'הוסיפו הוצאות קבועות במסך החודש, והן יופיעו כאן לפי יום החיוב.')),
+    ...(bills.length ? [el('ul', { className: 'bills' }, ...bills.map(row))] : []),
+    el('section', { className: 'panel' }, el('h2', {}, 'מנויים אפשריים'),
+      ...(state.repeating.length ? [
+        el('p', {}, 'בתי העסק האלה חייבו את הכרטיס באותו סכום בשני חודשים רצופים. שווה לבדוק אם אתם עדיין משתמשים בהם.'),
+        el('ul', { className: 'plain-list' }, ...state.repeating.map((r) => el('li', {}, el('span', {}, r.merchant), el('strong', {}, shekels(r.amount))))),
+      ] : [el('p', {}, 'אחרי שתטענו פירוט אשראי של שני חודשים רצופים, יופיעו כאן חיובים שחוזרים באותו סכום.')])),
+  );
+}
+
+// ---------- funds ----------
+
+const FUND_KINDS = { annual: 'הוצאה שנתית', saving: 'יעד חיסכון', emergency: 'קרן חירום' };
+
+function openDialog(title, ...content) {
+  const dialog = el('dialog', { onclose: () => dialog.remove() }, el('h2', {}, title), ...content,
+    el('button', { type: 'button', className: 'link', onclick: () => dialog.close() }, 'ביטול'));
+  document.body.append(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+const amountOf = (value) => {
+  const amount = parseAmount(value);
+  if (amount === undefined) throw new Error('הסכום לא ברור. כתבו מספר, למשל 1500');
+  return amount || null;
+};
+
+function editFund(fund) {
+  const kind = el('select', { name: 'kind' }, ...Object.entries(FUND_KINDS).map(([value, label]) => el('option', { value, selected: value === fund?.kind }, label)));
+  const sums = totals(state.entries);
+  const threeMonths = (sums.fixed.expected + sums.variable.expected) * 3;
+  const dialog = openDialog(fund ? 'עריכת קופה' : 'קופה חדשה',
+    form('שמירה', [
+      el('label', {}, el('span', {}, 'סוג'), kind),
+      field('שם', { name: 'name', value: fund?.name ?? '', maxLength: 60, placeholder: 'ביטוח רכב, חגים, קייטנה…', autocomplete: 'off' }),
+      field('סכום היעד', { name: 'target', value: formatAmount(fund?.target), inputMode: 'decimal', dir: 'ltr', autocomplete: 'off' }),
+      threeMonths ? el('p', { className: 'tip' }, `לקרן חירום מקובל לשמור כשלושה חודשי הוצאות. לפי החודש הזה: ${shekels(threeMonths)}.`) : null,
+      field('עד איזה חודש (חובה בהוצאה שנתית)', { name: 'due', type: 'month', value: fund?.due ?? '', required: false, placeholder: '2027-08', dir: 'ltr' }),
+      field('הפרשה חודשית (ריק = חישוב לפי חודש היעד)', { name: 'monthly', value: formatAmount(fund?.monthly), required: false, inputMode: 'decimal', dir: 'ltr', autocomplete: 'off' }),
+    ], async (data) => {
+      await api(fund ? `funds/${fund.id}` : 'funds', 'POST', {
+        kind: data.kind, name: data.name, target: amountOf(data.target), monthly: amountOf(data.monthly), due: data.due.trim() || null,
+      });
+      dialog.close();
+      await load();
+    }),
+    fund ? el('button', {
+      type: 'button', className: 'link bad',
+      onclick: async () => {
+        const back = fund.saved > 0 ? ` ${formatAmount(fund.saved)} ₪ יחזרו למאזן של ${monthName(month)}.` : '';
+        if (!confirm(`לסגור את הקופה "${fund.name}"?${back}`)) return;
+        dialog.close();
+        await fundAction(fund, 'close');
+      },
+    }, 'סגירת הקופה') : null);
+}
+
+async function fundAction(fund, action, extra) {
+  try {
+    await api(`funds/${fund.id}/${action}`, 'POST', { month: state.month, ...extra });
+  } catch (error) {
+    if (error.status === 401) { showLogin(); return; }
+    toast(error.message);
+  }
+  await load();
+}
+
+function moveMoney(fund, sign, suggested) {
+  const dialog = openDialog(`${sign > 0 ? 'הפקדה אל' : 'משיכה מתוך'} ${fund.name}`,
+    el('p', { className: 'tip' }, `נרשם ב${monthName(state.month)}.`),
+    form(sign > 0 ? 'הפקדה' : 'משיכה', [field('סכום', { name: 'amount', value: formatAmount(suggested || null), inputMode: 'decimal', dir: 'ltr', autocomplete: 'off' })],
+      async (data) => {
+        const amount = amountOf(data.amount);
+        if (!amount) throw new Error('חסר סכום');
+        await api(`funds/${fund.id}/move`, 'POST', { month: state.month, amount: sign * amount });
+        dialog.close();
+        await load();
+      }));
+}
+
+function renderFunds() {
+  document.title = `קופות · ${monthName(month)}`;
+  app.className = 'month';
+  const funds = state.funds.filter((f) => !f.closed);
+  const left = (f) => Math.max(0, fundPlan(f, state.month, thisMonth()) - f.deposited);
+  const saved = funds.reduce((n, f) => n + f.saved, 0);
+  const missing = funds.reduce((n, f) => n + left(f), 0);
+
+  const card = (f) => {
+    const share = Math.min(100, Math.floor((f.saved / f.target) * 100));
+    const meter = el('div', { className: 'meter' }, el('i', {}));
+    meter.firstChild.style.width = `${share}%`;
+    const next = left(f);
+    return el('section', { className: 'fund good' },
+      el('div', { className: 'fund-head' }, el('h2', {}, f.name),
+        el('button', { type: 'button', className: 'link', ariaLabel: `עריכת ${f.name}`, onclick: () => editFund(f) }, 'עריכה')),
+      el('p', { className: 'tip' }, `${FUND_KINDS[f.kind]}${f.due ? `, עד ${monthName(f.due)}` : ''}`),
+      meter,
+      el('p', {}, el('strong', {}, shekels(f.saved)), ` מתוך ${shekels(f.target)} (${share}%)`),
+      el('p', {}, f.saved >= f.target ? '✓ היעד הושג'
+        : next ? `להפריש ב${monthName(state.month)}: ${shekels(next)}`
+          : f.deposited ? '✓ ההפרשה לחודש הזה בוצעה' : 'לא נקבעה הפרשה לחודש הזה'),
+      el('div', { className: 'actions' },
+        el('button', { type: 'button', className: 'plain', onclick: () => moveMoney(f, 1, next) }, 'הפקדה'),
+        f.saved > 0 ? el('button', { type: 'button', className: 'plain', onclick: () => moveMoney(f, -1) }, 'משיכה') : null,
+        f.kind === 'annual' ? el('button', {
+          type: 'button', className: 'plain',
+          onclick: () => {
+            if (confirm(`לסמן ש"${f.name}" שולם? הכסף ייצא מהקופה, והיעד יעבור לשנה הבאה. את ההוצאה עצמה רושמים בטבלת החודש.`)) fundAction(f, 'paid');
+          },
+        }, 'שילמנו') : null));
+  };
+
+  app.replaceChildren(
+    monthBar(),
+    el('section', { className: 'year-total' },
+      el('h2', {}, funds.length ? `בקופות יש ${shekels(saved)}` : 'עוד אין קופות'),
+      el('p', {}, funds.length
+        ? (missing ? `נשאר להפריש החודש ${shekels(missing)}.` : 'אין עוד הפרשות מתוכננות לחודש הזה.')
+        : 'מפרישים קצת בכל חודש לביטוח, לחגים או לקייטנה, כדי שלא יפילו חודש אחד.')),
+    ...(funds.length ? [el('div', { className: 'funds' }, ...funds.map(card))] : []),
+    el('button', { type: 'button', className: 'primary new-fund', onclick: () => editFund(null) }, 'קופה חדשה'),
+    el('p', { className: 'tip' }, 'הקופות הן רישום בלבד, והכסף נשאר בחשבון שלכם. הפקדה יורדת מהמאזן של החודש, ומשיכה חוזרת אליו.'),
+  );
+}
+
+// ---------- card statement ----------
+
+const MISC = 'אשראי – שונות';
+
+function showImport() {
+  const at = state.month;
+  const holder = el('div', {});
+  const error = el('p', { className: 'error', role: 'alert' });
+  const file = el('input', {
+    type: 'file', accept: '.xlsx,.xls,.csv,.txt,.html',
+    onchange: async () => {
+      error.textContent = '';
+      holder.replaceChildren();
+      if (!file.files[0]) return;
+      try {
+        const [statement, { rules }] = await Promise.all([readStatement(file.files[0]), api('rules')]);
+        holder.replaceChildren(matchForm(statement, new Map(rules.map((r) => [r.merchant, r.target])), at, () => dialog.close()));
+      } catch (problem) {
+        error.textContent = problem instanceof TypeError || problem instanceof RangeError ? 'לא הצלחתי לקרוא את הקובץ' : problem.message;
+      }
+    },
+  });
+  const dialog = openDialog('טעינת פירוט אשראי',
+    el('p', {}, `הורידו מהאתר של מקס, כאל או ישראכרט את פירוט החיובים כקובץ אקסל, ובחרו אותו כאן. הסכומים ייכנסו לעמודה "בפועל" של ${monthName(at)}.`),
+    el('p', { className: 'tip' }, 'הקובץ נקרא במכשיר שלכם ולא נשלח. נשמרים רק שם בית העסק והסכומים.'),
+    el('label', {}, el('span', {}, 'קובץ הפירוט'), file), error, holder);
+  dialog.classList.add('settings', 'import');
+}
+
+function matchForm({ groups, skipped }, rules, at, close) {
+  const rows = state.entries.filter((e) => e.kind !== 'income' && e.name);
+  const lower = (value) => value.toLowerCase();
+  const guess = ({ merchant, category }) => {
+    const rule = rules.get(merchant);
+    if (rule) return rows.find((e) => e.name === rule)?.id ?? (rule === MISC ? 'misc' : 'own');
+    const match = rows.find((e) => e.name.length > 1 && lower(merchant).includes(lower(e.name)))
+      ?? rows.find((e) => category && (lower(category).includes(lower(e.name)) || lower(e.name).includes(lower(category))));
+    return match?.id ?? '';
+  };
+  const picks = groups.map((group) => {
+    const chosen = String(guess(group));
+    const option = (value, label) => el('option', { value, selected: String(value) === chosen }, label);
+    const select = el('select', { ariaLabel: `לאיזו שורה שייך ${group.merchant}` },
+      option('', 'לא לטעון'), ...rows.map((e) => option(e.id, e.name)),
+      option('misc', `שורה: ${MISC}`), option('own', `שורה בשם ${rules.get(group.merchant) && chosen === 'own' ? rules.get(group.merchant) : group.merchant}`));
+    return { group, select, ownName: chosen === 'own' ? rules.get(group.merchant) : group.merchant };
+  });
+  const replace = el('input', { type: 'checkbox' });
+  const created = new Map(); // kept between retries, so no row is added twice
+
+  return form('טעינה לטבלה', [
+    el('p', {}, `${groups.length} בתי עסק. בחרו לכל אחד לאיזו שורה הוא שייך, והבחירה תיזכר לפעם הבאה.${skipped ? ` ${skipped} חיובים שאינם בשקלים לא ייטענו.` : ''}`),
+    el('ul', { className: 'plain-list match' }, ...picks.map(({ group, select }) => el('li', {},
+      el('span', {}, group.merchant, el('small', {}, group.transactions.length === 1 ? 'חיוב אחד' : `${group.transactions.length} חיובים`)),
+      el('strong', {}, shekels(group.total)), select))),
+    el('label', { className: 'check' }, replace, el('span', {}, 'להחליף את מה שכבר רשום בפועל בשורות האלה, במקום להוסיף לו')),
+  ], async () => {
+    const existing = new Map(rows.map((e) => [e.name, e.id]));
+    const transactions = [];
+    const merchants = [];
+    for (const { group, select, ownName } of picks) {
+      let target = '';
+      if (select.value) {
+        let entry = Number(select.value);
+        target = rows.find((e) => e.id === entry)?.name;
+        if (!target) {
+          target = select.value === 'misc' ? MISC : ownName;
+          entry = existing.get(target) ?? created.get(target);
+          if (!entry) {
+            entry = (await api('entries', 'POST', { month: at, kind: 'variable', name: target, method: 'card', payer_id: defaultPayer() })).id;
+            created.set(target, entry);
+          }
+        }
+        transactions.push(...group.transactions.map((t) => ({ ...t, entry })));
+      }
+      merchants.push({ merchant: group.merchant, target, total: group.total });
+    }
+    if (!transactions.length) throw new Error('עוד לא נבחרה שורה לאף בית עסק');
+    const { added } = await api('import', 'POST', { month: at, transactions, merchants, replace: replace.checked });
+    close();
+    await load();
+    const known = transactions.length - added;
+    toast(`${added === 1 ? 'נטען חיוב אחד' : `נטענו ${added} חיובים`}${known ? `. ${known} כבר נטענו בעבר ולא נספרו שוב` : ''}`);
+  });
+}
 
 // ---------- the year ----------
 
@@ -254,7 +526,7 @@ function renderYear() {
         el('p', {}, `הכנסות ${shekels(income)}, הוצאות ${shekels(expenses)}. ${year.months.length === 1 ? 'יש נתונים לחודש אחד.' : `בממוצע ${shekels(Math.round(balance / year.months.length / 100) * 100, true)} לחודש, ב־${year.months.length} חודשים שיש בהם נתונים.`}`)),
       yearChart(months),
       yearTable(months, income, expenses),
-      el('p', { className: 'tip' }, 'שורה שעוד לא מולאה בפועל נספרת לפי התכנון, כמו בסיכום החודשי.'),
+      el('p', { className: 'tip' }, 'שורה שעוד לא מולאה בפועל נספרת לפי התכנון, כמו בסיכום החודשי. הפרשות לקופות לא נכללות.'),
     ] : [el('section', { className: 'copy' }, el('p', {}, `עוד אין נתונים לשנת ${year.year}.`),
       el('button', { type: 'button', className: 'primary', onclick: () => goTo(month) }, 'חזרה לחודש'))]),
   );
@@ -393,6 +665,15 @@ function renderRow(entry) {
   };
 
   const actual = amount('actual', 'בפועל');
+  const rollover = el('button', {
+    type: 'button', className: 'rollover', title: 'מה שנשאר עובר לחודש הבא',
+    ariaLabel: label('מה שנשאר עובר לחודש הבא'), 'aria-pressed': String(Boolean(entry.rollover)),
+    onclick: () => {
+      update({ rollover: entry.rollover ? 0 : 1 });
+      rollover.setAttribute('aria-pressed', String(Boolean(entry.rollover)));
+      toast(entry.rollover ? 'מה שיישאר בשורה יעבור לחודש הבא' : 'מה שיישאר בשורה לא יעבור לחודש הבא');
+    },
+  }, '↪');
   const row = el('tr', {
     id: `row-${entry.id}`,
     onkeydown: (event) => {
@@ -402,7 +683,8 @@ function renderRow(entry) {
   el('td', { className: 'name' }, name),
   entry.kind === 'income' ? null : el('td', { className: 'method' }, method),
   el('td', { className: 'payer' }, payer),
-  el('td', { className: 'num planned', 'data-label': 'תכנון' }, amount('planned', 'תכנון')),
+  el('td', { className: 'num planned', 'data-label': 'תכנון' }, amount('planned', 'תכנון'),
+    entry.carried ? el('small', { className: 'carry' }, `${shekels(entry.carried, true)} מחודש קודם`) : null),
   el('td', { className: 'num actual', 'data-label': 'בפועל' }, actual,
     el('button', {
       type: 'button', className: 'done', title: 'בפועל כמו בתכנון', ariaLabel: label('בפועל כמו בתכנון'),
@@ -410,6 +692,7 @@ function renderRow(entry) {
     }, '✓')),
   el('td', { className: 'num diff', 'data-label': 'הפרש' }),
   el('td', { className: 'del' },
+    entry.kind === 'variable' ? rollover : null,
     el('button', { type: 'button', ariaLabel: label('מחיקת השורה'), title: 'מחיקה', onclick: () => removeRow(entry, row) }, '×')));
   return row;
 }
@@ -459,7 +742,7 @@ function setDifference(cell, value) {
 }
 
 function refreshTotals() {
-  const sums = totals(state.entries);
+  const sums = totals(state.entries, state.funds, state.month, thisMonth());
   for (const entry of state.entries) {
     const cell = document.querySelector(`#row-${entry.id} .diff`);
     if (!cell) continue;
@@ -499,7 +782,15 @@ function renderSummary(sums) {
     : null);
   const people = [...state.users, { id: null, name: 'משותף' }].filter((u) => u.id !== null || sums.paid.get(null));
 
+  const week = state.month === thisMonth() && !blank ? weekBudget(sums, state.goal, new Date()) : null;
+
   document.getElementById('summary').replaceChildren(
+    week ? el('div', { className: 'week' },
+      el('p', {}, week.left > 0 ? 'נשאר להוציא עד שבת' : 'תקציב ההוצאות המשתנות נגמר'),
+      el('strong', { className: week.left > 0 ? '' : 'bad' }, week.left > 0 ? shekels(week.amount) : shekels(week.left)),
+      el('p', { className: 'tip' }, week.left > 0
+        ? `${week.planned ? 'מתקציב ההוצאות המשתנות' : 'אחרי ההוצאות הקבועות והקופות'} נשארו ${shekels(week.left)}, ל${week.daysLeft === 1 ? 'יום האחרון בחודש' : `־${week.daysLeft} ימים`}.`
+        : 'החודש כבר יצא יותר ממה שתוכנן, או בדיוק כמו שתוכנן.')) : '',
     el('div', { className: `verdict ${blank ? '' : expected < 0 ? 'bad' : 'good'}` },
       el('h2', {}, verdict),
       el('p', {}, detail),
@@ -513,6 +804,8 @@ function renderSummary(sums) {
         line('הכנסות', sums.income.planned, sums.income.actual),
         line('הוצאות קבועות', sums.fixed.planned, sums.fixed.actual),
         line('הוצאות משתנות', sums.variable.planned, sums.variable.actual),
+        sums.aside.planned || sums.aside.actual ? line('הפרשה לקופות', sums.aside.planned, sums.aside.actual) : '',
+        sums.carried ? line('יתרה מחודש קודם', 0, sums.carried) : '',
         line('מאזן', sums.balance.planned, sums.balance.actual, 'final'))),
     sums.paid.size ? el('div', { className: 'splits' },
       list('מי שילם', people.map((u) => [u.name, sums.paid.get(u.id) ?? 0])),
@@ -620,8 +913,8 @@ function download(name, entries, users) {
   const who = (id) => users.find((u) => u.id === id)?.name ?? 'משותף';
   const money = (n) => (n === null ? '' : (n / 100).toFixed(2));
   const rows = entries.map((e) => [e.month, SECTIONS[e.kind].title, e.name, e.kind === 'income' ? '' : METHODS[e.method], who(e.payer_id),
-    money(e.planned), money(e.actual), money(difference(e))]);
-  const csv = toCsv([['חודש', 'סוג', 'שם', 'אמצעי תשלום', 'מי', 'תכנון', 'בפועל', 'הפרש'], ...rows]);
+    money(e.planned), money(e.carried ?? 0), money(e.actual), money(difference(e))]);
+  const csv = toCsv([['חודש', 'סוג', 'שם', 'אמצעי תשלום', 'מי', 'תכנון', 'יתרה מחודש קודם', 'בפועל', 'הפרש'], ...rows]);
   const link = el('a', { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })), download: name });
   document.body.append(link);
   link.click();
@@ -655,7 +948,7 @@ function showSettings() {
       choices('גודל טקסט', 'size', { normal: 'רגיל', large: 'גדול', huge: 'גדול מאוד' }),
       choices('צפיפות', 'density', { comfortable: 'מרווח', compact: 'צפוף' })),
     el('section', {}, el('h3', {}, 'הטבלאות'), el('p', { className: 'tip' }, 'נשמר במכשיר הזה בלבד.'),
-      choices('סדר השורות', 'order', { added: 'לפי ההוספה', name: 'לפי שם', amount: 'מהסכום הגבוה' }, () => { if (view === 'month') load(); }),
+      choices('סדר השורות', 'order', { added: 'לפי ההוספה', name: 'לפי שם', amount: 'מהסכום הגבוה' }, () => { if (view !== 'year') load(); }),
       choices('אמצעי תשלום בשורה חדשה', 'method', METHODS),
       choices('מי שילם בשורה חדשה', 'payer', { me: 'אני', ...(partner ? { partner: partner.name } : {}), joint: 'משותף' })),
     el('section', {}, el('h3', {}, 'יעד חיסכון חודשי'), el('p', { className: 'tip' }, 'משותף לשניכם. שדה ריק מבטל את היעד.'),
@@ -700,7 +993,7 @@ function showSettings() {
 async function start() {
   try {
     state = await api(`state?month=${month}`);
-    renderMonth();
+    render();
   } catch (error) {
     if (error.status !== 401) return toast(error.message, { label: 'ניסיון נוסף', run: start }, true);
     try {

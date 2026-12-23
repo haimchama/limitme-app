@@ -14,7 +14,7 @@ let platform;
 before(async () => {
   platform = await getPlatformProxy({ persist: false });
   const db = platform.env.DB;
-  const sql = (await readFile('migrations/0001_init.sql', 'utf8')).replace(/--.*/g, '');
+  const sql = (await Promise.all(['0001_init', '0002_tools'].map((f) => readFile(`migrations/${f}.sql`, 'utf8')))).join('\n').replace(/--.*/g, '');
   for (const s of sql.split(';').map((x) => x.trim()).filter(Boolean)) await db.prepare(s).run();
   await db.prepare("INSERT INTO settings VALUES ('setup_code_hash', ?)").bind(sha(CODE)).run();
 });
