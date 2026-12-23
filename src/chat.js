@@ -1,11 +1,10 @@
-import Anthropic from '@anthropic-ai/sdk';
 import { totals } from '../public/money.js';
+import { PROVIDERS } from './providers.js';
 
 // The assistant can read the budget and propose changes. It never writes: each
 // proposal goes back to the browser, which runs it through the normal API only
 // after the person approves it.
 
-const MODEL = 'claude-opus-5-6';
 const MAX_STEPS = 8;
 
 const SYSTEM = `You are the assistant inside "הוצאות הבית", the private household budget app of a couple in Israel. Both of them use it, each with their own login. Help them understand their budget and change it when they ask.
@@ -103,10 +102,21 @@ const sums = (all) => ({
 });
 const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
 
+// The household picks one provider. Until then it is Workers AI, which needs no key.
+export async function currentProvider(db) {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = 'assistant'").first();
+  return Object.hasOwn(PROVIDERS, row?.value ?? '') ? row.value : 'cloudflare';
+}
+export const providerStatus = async (env) => ({
+  provider: await currentProvider(env.DB),
+  ready: Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => [id, p.ready(env)])),
+});
+
 export async function chat({ env, user, body, helpers }) {
   const { MONTH, fail, readMonth, readHistory, cleanFields, cleanFund, cleanCard } = helpers;
   const db = env.DB;
-  if (!env.ANTHROPIC_API_KEY) fail(503, 'העוזר עוד לא הופעל. צריך להוסיף מפתח API בהגדרות של Cloudflare');
+  const provider = PROVIDERS[await currentProvider(db)];
+  if (!provider.ready(env)) fail(503, provider.missing);
 
   const history = Array.isArray(body.messages) ? body.messages : [];
   const valid = history.length > 0 && history.length <= 30 && history[0]?.role === 'user' && history.at(-1)?.role === 'user'
@@ -284,56 +294,58 @@ export async function chat({ env, user, body, helpers }) {
     propose_changes: propose,
   };
 
-  const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY, maxRetries: 1, timeout: 120000 });
-  const messages = [
-    ...history.map((m) => ({ role: m.role, content: m.text })),
-    // Kept out of SYSTEM, so the cached part never changes.
-    { role: 'system', content: `Today is ${today()}. The person writing is user id ${user.id}. The month open on their screen is ${body.month}.` },
-  ];
-
-  try {
-    for (let step = 0; step < MAX_STEPS; step++) {
-      const response = await client.beta.messages.create({
-        model: MODEL,
-        max_tokens: 16000,
-        betas: ['server-side-fallback-2026-07-01'],
-        fallbacks: 'default',
-        output_config: { effort: 'medium' },
-        cache_control: { type: 'ephemeral' },
-        system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }],
-        tools: TOOLS,
-        messages,
-      });
-      if (response.stop_reason === 'refusal') fail(502, 'העוזר לא יכול לענות על הבקשה הזו. נסו לנסח אותה אחרת');
-      if (response.stop_reason === 'end_turn') {
-        const text = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
-        return { text: text || (proposals.length ? 'אלה השינויים שהוצעו:' : 'לא התקבלה תשובה. נסו לשאול שוב.'), proposals };
+  async function answer(input) {
+    try {
+      const { name } = input;
+      if (!Object.hasOwn(run, name)) fail(400, 'Unknown tool');
+      let args = input.input ?? {};
+      if (typeof args === 'string') {
+        try { args = JSON.parse(args || '{}'); } catch { fail(400, 'The arguments are not valid JSON'); }
       }
-      if (response.stop_reason !== 'tool_use') fail(502, 'התשובה נקטעה באמצע. נסו לשאול שוב');
-
-      messages.push({ role: 'assistant', content: response.content });
-      const results = [];
-      for (const call of response.content.filter((b) => b.type === 'tool_use')) {
-        const result = { type: 'tool_result', tool_use_id: call.id };
-        try {
-          const output = await (Object.hasOwn(run, call.name) ? run[call.name](call.input ?? {}) : fail(400, 'Unknown tool'));
-          result.content = typeof output === 'string' ? output : JSON.stringify(output);
-        } catch (error) {
-          if (!error.status) throw error;
-          Object.assign(result, { is_error: true, content: error.message });
-        }
-        results.push(result);
-      }
-      messages.push({ role: 'user', content: results });
+      if (!args || typeof args !== 'object') fail(400, 'The arguments must be an object');
+      const output = await run[name](args);
+      return { ...input, content: typeof output === 'string' ? output : JSON.stringify(output) };
+    } catch (error) {
+      if (!error.status) throw error;
+      return { ...input, failed: true, content: error.message };
     }
-  } catch (error) {
-    if (!(error instanceof Anthropic.APIError)) throw error;
-    // Only the kind of failure is logged, never the conversation.
-    console.error('Claude API', error.status, error.name);
-    if (error instanceof Anthropic.AuthenticationError || error instanceof Anthropic.PermissionDeniedError) fail(502, 'מפתח ה־API של העוזר לא תקין. צריך לעדכן אותו ב־Cloudflare');
-    if (error instanceof Anthropic.RateLimitError) fail(503, 'העוזר עמוס כרגע, או שהגעתם למגבלת השימוש. נסו שוב בעוד דקה');
-    if (error instanceof Anthropic.BadRequestError) fail(502, 'הבקשה לעוזר נדחתה. בדקו שיש יתרה בחשבון ה־API');
-    fail(502, 'אין כרגע קשר עם העוזר. נסו שוב');
   }
-  return fail(502, 'הבקשה הייתה ארוכה מדי. נסו לשאול בחלקים קטנים יותר');
+
+  async function converse(model) {
+    proposals.length = 0;
+    const next = provider.open({
+      env,
+      model,
+      system: SYSTEM,
+      context: `Today is ${today()}. The person writing is user id ${user.id}. The month open on their screen is ${body.month}.`,
+      tools: TOOLS,
+      history,
+    });
+    let results;
+    for (let step = 0; step < MAX_STEPS; step++) {
+      const { text, calls } = await next(results);
+      if (!calls.length) {
+        return {
+          text: text.trim() || (proposals.length ? 'אלה השינויים שהוצעו:' : 'לא התקבלה תשובה. נסו לשאול שוב.'),
+          proposals,
+          by: `${provider.label}, ${model.split('/').at(-1)}`,
+        };
+      }
+      results = [];
+      for (const call of calls) results.push(await answer(call));
+    }
+    return fail(502, 'הבקשה הייתה ארוכה מדי. נסו לשאול בחלקים קטנים יותר');
+  }
+
+  for (const [i, model] of provider.models.entries()) {
+    try {
+      return await converse(model);
+    } catch (error) {
+      if (!error.tryNext || i === provider.models.length - 1) {
+        if (error.status) fail(error.status, error.message);
+        throw error;
+      }
+    }
+  }
+  return null;
 }

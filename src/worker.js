@@ -1,4 +1,5 @@
-import { chat } from './chat.js';
+import { chat, providerStatus } from './chat.js';
+import { PROVIDERS } from './providers.js';
 
 const SESSION_DAYS = 90;
 const WINDOW_MS = 15 * 60 * 1000;
@@ -265,6 +266,15 @@ async function readHistory(db, from, to) {
 async function privateRoutes(env, request, path, body, user) {
   const db = env.DB;
   const { method } = request;
+
+  if (path === '/api/assistant') {
+    if (method === 'POST') {
+      if (typeof body.provider !== 'string' || !Object.hasOwn(PROVIDERS, body.provider)) fail(400, 'ספק לא מוכר');
+      if (!PROVIDERS[body.provider].ready(env)) fail(400, PROVIDERS[body.provider].missing);
+      await db.prepare("INSERT INTO settings (key, value) VALUES ('assistant', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1").bind(body.provider).run();
+    }
+    return json(await providerStatus(env));
+  }
 
   if (method === 'POST' && path === '/api/chat') {
     const bucket = `chat:${user.id}`;

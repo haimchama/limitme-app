@@ -4,7 +4,8 @@
 רצה כ-Cloudflare Worker עם מסד נתונים D1.
 
 - `src/worker.js` – ה-API, הכניסה והסשנים
-- `src/chat.js` – השיחה עם Claude. קורא נתונים ומציע שינויים; הביצוע רק אחרי אישור בממשק. דורש Secret בשם `ANTHROPIC_API_KEY`
+- `src/chat.js` – העוזר. קורא נתונים ומציע שינויים; הביצוע רק אחרי אישור בממשק
+- `src/providers.js` – ספקי ה-AI: Workers AI (בלי מפתח), Gemini (Secret בשם `GEMINI_API_KEY`), Claude (Secret בשם `ANTHROPIC_API_KEY`)
 - `public/` – הממשק; החישובים ב-`public/money.js`
 - `public/statement.js`, `public/pdf.js` – קריאת קובצי פירוט אשראי, בדפדפן בלבד. `public/vendor/pdfjs` הוא העתק של pdfjs-dist
 - `migrations/` – מבנה מסד הנתונים

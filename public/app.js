@@ -162,7 +162,7 @@ function topBar(name, nav) {
       tab('year', 'שנה', () => loadYear(month.slice(0, 4)))),
     el('button', { type: 'button', className: 'account', onclick: showSettings }, `הגדרות · ${name}`),
     nav,
-    el('button', { type: 'button', className: 'primary ask', onclick: showChat }, 'שאלו את Claude'));
+    el('button', { type: 'button', className: 'primary ask', onclick: showChat }, 'שאלו את העוזר'));
 }
 
 const stepper = (label, previous, next, extra) => el('nav', { className: 'months', 'aria-label': 'מעבר בין תקופות' },
@@ -517,7 +517,14 @@ function renderCards() {
   );
 }
 
-// ---------- chat with Claude ----------
+// ---------- the assistant ----------
+
+// Which company answers, and what happens there to what is sent.
+const PROVIDERS = {
+  cloudflare: { name: 'Cloudflare, חינם', privacy: 'המידע נשלח למודל שרץ ב־Cloudflare, שבה גם שמורה האפליקציה. לפי Cloudflare הוא לא נשמר ולא משמש לאימון.' },
+  gemini: { name: 'Gemini, חינם', privacy: 'המידע נשלח ל־Google. במפתח חינמי Google יכולה להשתמש בו לשיפור המוצרים שלה.' },
+  claude: { name: 'Claude, בתשלום', privacy: 'המידע נשלח ל־Anthropic ונשמר שם עד 30 יום. כל שאלה עולה כסף.' },
+};
 
 // Lives only in this page: leaving the app or refreshing starts a new chat.
 let talk = [];
@@ -530,7 +537,7 @@ function showChat() {
   const log = el('div', { className: 'chat-log', role: 'log', 'aria-label': 'השיחה' });
   const error = el('p', { className: 'error', role: 'alert' });
   const input = el('textarea', {
-    rows: 2, maxLength: 4000, ariaLabel: 'הודעה ל־Claude', placeholder: 'שאלה או בקשה, למשל: תוסיף דלק 300 ₪',
+    rows: 2, maxLength: 4000, ariaLabel: 'הודעה לעוזר', placeholder: 'שאלה או בקשה, למשל: תוסיף דלק 300 ₪',
     onkeydown: (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(input.value); }
     },
@@ -538,17 +545,19 @@ function showChat() {
   const button = el('button', { className: 'primary' }, 'שליחה');
   const box = el('form', { className: 'chat-form', onsubmit: (event) => { event.preventDefault(); send(input.value); } }, input, button);
   const conversation = talk; // a chat cleared while waiting must not get the old answer
+  let provider;
   const draw = () => {
     button.disabled = talkBusy;
     log.replaceChildren(
       ...(talk.length ? [] : [
         el('p', {}, 'אפשר לשאול על התקציב, או לבקש להוסיף ולשנות. שום שינוי לא מתבצע בלי אישור שלך.'),
         ...EXAMPLES.map((text) => el('button', { type: 'button', className: 'plain', onclick: () => send(text) }, text)),
-        el('p', { className: 'tip' }, 'כדי לענות, נתוני התקציב הדרושים והשמות הפרטיים שלכם נשלחים ל־Anthropic, החברה של Claude. סיסמאות לא נשלחות.')]),
+        el('p', { className: 'tip' }, `כדי לענות נשלחים נתוני התקציב הדרושים והשמות הפרטיים שלכם, אף פעם לא סיסמאות. ${PROVIDERS[provider]?.privacy ?? ''} אפשר להחליף ספק בהגדרות.`)]),
       ...talk.flatMap((m) => [
         el('p', { className: `bubble ${m.role}`, dir: 'auto' }, m.text),
+        ...(m.by ? [el('small', { className: 'by' }, `ענה: ${m.by}`)] : []),
         ...(m.proposals?.length ? [proposalCard(m, draw)] : [])]),
-      ...(talkBusy ? [el('p', { className: 'tip', role: 'status' }, 'Claude בודק. זה יכול לקחת עד דקה…')] : []));
+      ...(talkBusy ? [el('p', { className: 'tip', role: 'status' }, 'העוזר בודק. זה יכול לקחת עד דקה…')] : []));
     log.scrollTop = log.scrollHeight;
   };
 
@@ -564,7 +573,7 @@ function showChat() {
       let recent = talk.slice(-20);
       recent = recent.slice(recent.findIndex((m) => m.role === 'user'));
       const answer = await api('chat', 'POST', { month, messages: recent.map((m) => ({ role: m.role, text: (m.note ?? '') + m.text })) });
-      conversation.push({ role: 'assistant', text: answer.text, proposals: answer.proposals.map((p) => ({ ...p, status: 'waiting' })) });
+      conversation.push({ role: 'assistant', text: answer.text, by: answer.by, proposals: answer.proposals.map((p) => ({ ...p, status: 'waiting' })) });
     } catch (problem) {
       if (problem.status === 401) { showLogin('פג תוקף ההתחברות. היכנסו שוב'); return; }
       conversation.splice(conversation.indexOf(message), 1);
@@ -576,8 +585,8 @@ function showChat() {
     }
   }
 
-  const dialog = el('dialog', { className: 'chat', ariaLabel: 'שיחה עם Claude', onclose: () => dialog.remove() },
-    el('div', { className: 'fund-head' }, el('h2', {}, 'שיחה עם Claude'),
+  const dialog = el('dialog', { className: 'chat', ariaLabel: 'שיחה עם העוזר', onclose: () => dialog.remove() },
+    el('div', { className: 'fund-head' }, el('h2', {}, 'שיחה עם העוזר'),
       el('button', { type: 'button', className: 'link', onclick: () => dialog.close() }, 'סגירה')),
     log, error, box);
   document.body.append(dialog);
@@ -585,9 +594,10 @@ function showChat() {
   drawTalk = draw;
   draw();
   input.focus();
+  api('assistant').then((data) => { provider = data.provider; if (!talk.length) draw(); }, () => {});
 }
 
-// Tells Claude, on the next message, what became of its last proposals.
+// Tells the assistant, on the next message, what became of its last proposals.
 function proposalNote() {
   const last = talk.at(-1)?.proposals ?? [];
   const words = { waiting: 'not approved yet', done: 'approved and done', declined: 'declined', failed: 'failed' };
@@ -1201,6 +1211,26 @@ function download(name, entries, users) {
   setTimeout(() => URL.revokeObjectURL(link.href), 60000);
 }
 
+// Shared by both people, unlike the display settings.
+function assistantSettings(notice) {
+  const box = el('div', {}, el('p', { className: 'tip' }, 'טוען…'));
+  const draw = ({ provider, ready }) => box.replaceChildren(
+    el('fieldset', { className: 'choices' }, el('legend', {}, 'מי עונה'), el('div', {},
+      ...Object.entries(PROVIDERS).map(([id, { name }]) => el('label', {},
+        el('input', {
+          type: 'radio', name: 'assistant', value: id, checked: id === provider, disabled: !ready[id],
+          onchange: async () => {
+            try {
+              draw(await api('assistant', 'POST', { provider: id }));
+              notice('הספק של העוזר הוחלף');
+            } catch (error) { draw({ provider, ready }); notice(error.message); }
+          },
+        }), el('span', {}, ready[id] ? name : `${name} (חסר מפתח)`))))),
+    el('p', { className: 'tip' }, PROVIDERS[provider].privacy));
+  api('assistant').then(draw, (error) => box.replaceChildren(el('p', { className: 'tip' }, error.message)));
+  return el('section', {}, el('h3', {}, 'העוזר'), el('p', { className: 'tip' }, 'משותף לשניכם.'), box);
+}
+
 function showSettings() {
   const { users, me, username, goal } = state;
   const partner = users.find((u) => u.id !== me);
@@ -1240,6 +1270,7 @@ function showSettings() {
           state.goal = value || null;
           refresh();
         })),
+    assistantSettings(notice),
     el('section', {}, el('h3', {}, 'ייצוא לאקסל'), el('div', { className: 'actions' },
       plain(`רק ${monthName(state.month)}`, async () => download(`budget-${state.month}.csv`, state.entries, users)),
       plain('כל החודשים', async () => download('budget-all.csv', (await api('export')).entries, users)))),

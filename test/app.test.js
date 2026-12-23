@@ -12,7 +12,7 @@ const [K1, K2, K3] = ['a', 'b', 'c'].map((c) => c.repeat(64));
 let platform;
 
 before(async () => {
-  platform = await getPlatformProxy({ persist: false });
+  platform = await getPlatformProxy({ persist: false, remoteBindings: false });
   const db = platform.env.DB;
   const sql = (await Promise.all(['0001_init', '0002_tools', '0003_cards'].map((f) => readFile(`migrations/${f}.sql`, 'utf8')))).join('\n').replace(/--.*/g, '');
   for (const s of sql.split(';').map((x) => x.trim()).filter(Boolean)) await db.prepare(s).run();
