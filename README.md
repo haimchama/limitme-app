@@ -5,6 +5,7 @@
 
 - `src/worker.js` – ה-API, הכניסה והסשנים
 - `public/` – הממשק; החישובים ב-`public/money.js`
+- `public/statement.js` – קריאת קובצי פירוט אשראי, בדפדפן בלבד
 - `migrations/` – מבנה מסד הנתונים
 
 ## פיתוח
@@ -17,4 +18,7 @@
 
 ## פריסה
 
-`npx wrangler deploy`, או חיבור הריפו ב-Cloudflare (Workers Builds), ואז כל push לענף הראשי נפרס לבד.
+כל push לענף `claude/brave-hopper-xjvfwi` נפרס לכתובת `budget.tkb-pro.com` דרך Cloudflare Workers Builds.
+אפשר לפרוס גם מ-GitHub: **Actions**, ואז **Deploy to Cloudflare**. זה דורש את ה-secrets `CLOUDFLARE_API_TOKEN` ו-`CLOUDFLARE_ACCOUNT_ID`.
+
+הפריסה לא מריצה migrations. קובץ חדש ב-`migrations/` צריך להחיל על מסד הנתונים `limitme` לפני ה-push.
