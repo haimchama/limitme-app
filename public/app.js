@@ -525,27 +525,33 @@ function showImport() {
   const holder = el('div', {});
   const error = el('p', { className: 'error', role: 'alert' });
   const file = el('input', {
-    type: 'file', accept: '.xlsx,.xls,.csv,.txt,.html',
+    type: 'file',
+    // Android greys out files unless their MIME type is listed too.
+    accept: ['.pdf', '.xlsx', '.xls', '.csv', 'application/pdf', 'application/vnd.ms-excel', 'text/csv', 'text/comma-separated-values',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'].join(','),
     onchange: async () => {
       error.textContent = '';
       holder.replaceChildren();
       if (!file.files[0]) return;
+      holder.replaceChildren(el('p', { role: 'status' }, 'קורא את הקובץ…'));
+      const askPassword = (wrong) => prompt(`${wrong ? 'הסיסמה שגויה. ' : ''}הקובץ מוגן בסיסמה, לרוב מספר תעודת הזהות. היא משמשת רק לפתיחה כאן ולא נשמרת.`);
       try {
-        const [statement, { rules }] = await Promise.all([readStatement(file.files[0]), api('rules')]);
+        const [statement, { rules }] = await Promise.all([readStatement(file.files[0], askPassword), api('rules')]);
         holder.replaceChildren(matchForm(statement, new Map(rules.map((r) => [r.merchant, r.target])), at, () => dialog.close()));
       } catch (problem) {
+        holder.replaceChildren();
         error.textContent = problem instanceof TypeError || problem instanceof RangeError ? 'לא הצלחתי לקרוא את הקובץ' : problem.message;
       }
     },
   });
   const dialog = openDialog('טעינת פירוט אשראי',
-    el('p', {}, `הורידו מהאתר של מקס, כאל או ישראכרט את פירוט החיובים כקובץ אקסל, ובחרו אותו כאן. הסכומים ייכנסו לעמודה "בפועל" של ${monthName(at)}.`),
+    el('p', {}, `הורידו מהאתר של מקס, כאל או ישראכרט את פירוט החיובים, כ־PDF או כקובץ אקסל, ובחרו אותו כאן. הסכומים ייכנסו לעמודה "בפועל" של ${monthName(at)}.`),
     el('p', { className: 'tip' }, 'הקובץ נקרא במכשיר שלכם ולא נשלח. נשמרים רק 4 הספרות האחרונות של הכרטיס, שמות בתי העסק והסכומים.'),
     el('label', {}, el('span', {}, 'קובץ הפירוט'), file), error, holder);
   dialog.classList.add('settings', 'import');
 }
 
-function matchForm({ groups, skipped, cards, issuer }, rules, at, close) {
+function matchForm({ groups, skipped, cards, issuer, total, count }, rules, at, close) {
   const rows = state.entries.filter((e) => e.kind !== 'income' && e.name);
   const lower = (value) => value.toLowerCase();
   const guess = ({ merchant, category }) => {
@@ -576,6 +582,8 @@ function matchForm({ groups, skipped, cards, issuer }, rules, at, close) {
   const created = new Map(); // kept between retries, so no row is added twice
 
   return form('טעינה לטבלה', [
+    el('p', { className: 'found' }, el('strong', {}, `${count === 1 ? 'נמצא חיוב אחד' : `נמצאו ${count} חיובים`} בסך ${shekels(total)}`),
+      el('br'), 'ודאו שזה הסכום שמופיע בפירוט לפני שממשיכים.'),
     el('p', {}, `${groups.length} בתי עסק. בחרו לכל אחד לאיזו שורה הוא שייך, והבחירה תיזכר לפעם הבאה.${skipped ? ` ${skipped} חיובים שאינם בשקלים לא ייטענו.` : ''}`),
     ...[...cardPicks].map(([last4, select]) => el('label', {}, el('span', {}, last4 ? `הכרטיס שמסתיים ב־${last4}` : 'לא זוהה כרטיס בקובץ. של איזה כרטיס הפירוט?'), select)),
     el('ul', { className: 'plain-list match' }, ...picks.map(({ group, select }) => el('li', {},

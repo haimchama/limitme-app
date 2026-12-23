@@ -5,7 +5,7 @@
 
 - `src/worker.js` – ה-API, הכניסה והסשנים
 - `public/` – הממשק; החישובים ב-`public/money.js`
-- `public/statement.js` – קריאת קובצי פירוט אשראי, בדפדפן בלבד
+- `public/statement.js`, `public/pdf.js` – קריאת קובצי פירוט אשראי, בדפדפן בלבד. `public/vendor/pdfjs` הוא העתק של pdfjs-dist
 - `migrations/` – מבנה מסד הנתונים
 
 ## פיתוח

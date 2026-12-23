@@ -1,5 +1,7 @@
-// Reads a card statement (xlsx, csv, or an html table saved as xls) inside the
-// browser. The file itself is never uploaded.
+// Reads a card statement (pdf, xlsx, csv, or an html table saved as xls) inside
+// the browser. The file itself is never uploaded.
+
+import { readPdf } from './pdf.js';
 
 async function unzip(buffer) {
   const view = new DataView(buffer);
@@ -102,6 +104,9 @@ function findColumns(row) {
 // The card is named in a title row above its table, e.g. "המסתיים ב-1234"
 // or "מסטרקארד - 1234".
 function cardInTitle(row) {
+  const line = row.join(' ');
+  const numbers = line.match(/(?<![\d/.,])\d{4}(?![\d/.,])/g) ?? [];
+  if (/מסתיי(ם|מת)/.test(line) && numbers.length === 1) return numbers[0];
   for (const cell of row) {
     const ending = /מסתיי(?:ם|מת) ב\D{0,3}(\d{4})(?!\d)/.exec(cell);
     if (ending) return ending[1];
@@ -112,7 +117,7 @@ function cardInTitle(row) {
 }
 
 function guessIssuer(rows) {
-  const text = rows.slice(0, 15).map((row) => row.map(clean).join(' ')).join(' ');
+  const text = rows.slice(0, 40).map((row) => row.map(clean).join(' ')).join(' ');
   if (/אמריקן אקספרס|amex/i.test(text)) return 'amex';
   if (/ישראכרט|isracard|תאריך רכישה/i.test(text)) return 'isracard';
   if (/קטגוריה/.test(text)) return 'max';
@@ -144,24 +149,58 @@ function extract(rows) {
   return { found: Boolean(columns), transactions, skipped };
 }
 
+const MONEY = /[₪$€]?\s?[-−]?\s?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}(?!\d)[-−]?\s?[₪$€]?/g;
+const DATE = /(?<![\d/.])\d{1,2}[./-]\d{1,2}[./-](?:20\d\d|\d\d)(?!\d)/g;
+
+// A PDF has no real columns, so a charge is any line with a date, a name and
+// an amount. When a line has two amounts, the one under "סכום חיוב" counts, or
+// else the leftmost: statements put the charge after the original price.
+function extractPdf(rows) {
+  let card = '';
+  let chargeAt = null;
+  let skipped = 0;
+  const transactions = [];
+  for (const row of rows) {
+    const line = row.map((cell) => cell.text).join(' ');
+    const header = /תאריך|בית ה?עסק/.test(line) && row.find((cell) => /^(סכום )?ה?חיוב( ב?(ש"ח|₪))?$/.test(cell.text));
+    if (header) chargeAt = header.middle;
+    const dates = line.match(DATE);
+    const amounts = row.flatMap((cell) => (cell.text.replace(DATE, ' ').match(MONEY) ?? []).map((text) => ({ text, middle: cell.middle })));
+    const names = row.map((cell) => clean(cell.text.replace(DATE, ' ').replace(MONEY, ' ').replace(/[₪$€]/g, ' ')))
+      .filter((text) => (text.match(/[A-Za-z\u05d0-\u05ea]/g) ?? []).length > 1);
+    if (!dates || !amounts.length || !names.length || /סה["״']{1,2}כ|סך הכל|סך חיוב|לחיוב ב|מועד ה?חיוב/.test(line)) {
+      card = cardInTitle(row.map((cell) => clean(cell.text))) ?? card;
+      continue;
+    }
+    const charge = chargeAt === null ? amounts.at(-1)
+      : amounts.reduce((best, a) => (Math.abs(a.middle - chargeAt) <= Math.abs(best.middle - chargeAt) ? a : best));
+    const amount = /[$€]/.test(charge.text) ? null : toAgorot(clean(charge.text));
+    if (amount === null) { skipped++; continue; }
+    if (amount) transactions.push({ date: toDate(dates[0]), merchant: names[0].slice(0, 100), amount, category: '', card });
+  }
+  return { found: true, transactions, skipped };
+}
+
 const sha256 = async (text) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))]
   .map((b) => b.toString(16).padStart(2, '0')).join('');
 
-export async function readStatement(file) {
-  if (file.size > 8e6) throw new Error('הקובץ גדול מדי');
+export async function readStatement(file, askPassword) {
+  if (file.size > 15e6) throw new Error('הקובץ גדול מדי');
   const buffer = await file.arrayBuffer();
   const head = new Uint8Array(buffer.slice(0, 4));
+  const isPdf = new TextDecoder('latin1').decode(buffer.slice(0, 1024)).includes('%PDF-');
   let rows;
-  if (head[0] === 0x50 && head[1] === 0x4b) rows = await readXlsx(buffer);
+  if (isPdf) rows = await readPdf(buffer, askPassword);
+  else if (head[0] === 0x50 && head[1] === 0x4b) rows = await readXlsx(buffer);
   else if (head[0] === 0xd0 && head[1] === 0xcf) throw new Error('זה קובץ xls ישן. פתחו אותו באקסל, שמרו כ־xlsx ונסו שוב');
   else {
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); } catch { text = new TextDecoder('windows-1255').decode(buffer); }
     rows = /^\s*</.test(text) ? readHtml(text) : readCsv(text);
   }
-  const { found, transactions, skipped } = extract(rows);
+  const { found, transactions, skipped } = isPdf ? extractPdf(rows) : extract(rows);
   if (!found) throw new Error('לא מצאתי בקובץ טבלת עסקאות עם תאריך, בית עסק וסכום');
-  if (!transactions.length) throw new Error('לא מצאתי בקובץ חיובים בשקלים');
+  if (!transactions.length) throw new Error(isPdf ? 'קראתי את ה־PDF, אבל לא זיהיתי בו שורות של חיובים בשקלים' : 'לא מצאתי בקובץ חיובים בשקלים');
 
   // Two identical purchases on one day are real, so each gets its own number.
   const seen = new Map();
@@ -179,7 +218,9 @@ export async function readStatement(file) {
   }
   return {
     skipped,
-    issuer: guessIssuer(rows),
+    total: transactions.reduce((n, t) => n + t.amount, 0),
+    count: transactions.length,
+    issuer: guessIssuer(isPdf ? rows.map((row) => row.map((cell) => cell.text)) : rows),
     cards: [...new Set(transactions.map((t) => t.card))],
     groups: [...groups.values()].sort((a, b) => b.total - a.total),
   };

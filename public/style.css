@@ -166,6 +166,7 @@ dialog h2 { margin-bottom: 1rem; }
 form select { width: 100%; min-height: 46px; padding: .4rem .7rem; border: 1px solid var(--soft); border-radius: 6px; background: var(--sheet); }
 form .check input { width: 20px; min-height: 20px; flex: none; }
 .settings.import { padding-top: 1.25rem; } .import > * { margin-bottom: 1rem; }
+.found { padding: .8rem 1rem; border-radius: 6px; background: var(--field); }
 .match li { display: grid; grid-template-columns: 1fr auto; gap: .4rem 1rem; } .match select { grid-column: 1 / -1; }
 
 .year-total h2 { font-size: 2.1rem; line-height: 1.15; font-weight: 800; } .year-total { text-align: center; }
