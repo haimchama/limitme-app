@@ -5,6 +5,7 @@
   "compatibility_date": "2026-09-01",
   "routes": [{ "pattern": "budget.tkb-pro.com", "custom_domain": true }],
   "workers_dev": false,
+  "preview_urls": false,
   "assets": { "directory": "./public", "run_worker_first": ["/api/*"] },
   "d1_databases": [
     { "binding": "DB", "database_name": "limitme", "database_id": "e3109c7b-e177-4531-80bf-0801aa8979ce" }
