@@ -1,0 +1,14 @@
+{
+  "name": "limitme-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler d1 migrations apply DB --local && wrangler dev",
+    "test": "node --test test/*.test.js",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@fontsource-variable/assistant": "^5.3.1",
+    "wrangler": "^4.177.0"
+  }
+}
