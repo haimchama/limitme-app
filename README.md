@@ -19,6 +19,5 @@
 ## פריסה
 
 כל push לענף `claude/brave-hopper-xjvfwi` נפרס לכתובת `budget.tkb-pro.com` דרך Cloudflare Workers Builds.
-אפשר לפרוס גם מ-GitHub: **Actions**, ואז **Deploy to Cloudflare**. זה דורש את ה-secrets `CLOUDFLARE_API_TOKEN` ו-`CLOUDFLARE_ACCOUNT_ID`.
 
 הפריסה לא מריצה migrations. קובץ חדש ב-`migrations/` צריך להחיל על מסד הנתונים `limitme` לפני ה-push.
