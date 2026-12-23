@@ -94,11 +94,33 @@ function findColumns(row) {
     amount: find(/^סכום ה?חיוב/, /^סכום ה?עסקה/, /^סכום/),
     currency: find(/^מטבע ה?חיוב/),
     category: find(/^קטגוריה/, /^ענף/),
+    card: find(/4 ספרות/),
   };
   return columns.date >= 0 && columns.merchant >= 0 && columns.amount >= 0 ? columns : null;
 }
 
+// The card is named in a title row above its table, e.g. "המסתיים ב-1234"
+// or "מסטרקארד - 1234".
+function cardInTitle(row) {
+  for (const cell of row) {
+    const ending = /מסתיי(?:ם|מת) ב\D{0,3}(\d{4})(?!\d)/.exec(cell);
+    if (ending) return ending[1];
+    const last = /(?:^|[^\d/.])(\d{4})$/.exec(cell);
+    if (last && !/^20[23]\d$/.test(last[1]) && /כרטיס|ויזה|מסטרקארד|ישראכרט|אמריקן|אמקס|דיינרס|גולד|פלטינ|visa|master|amex|gold|platinum/i.test(cell)) return last[1];
+  }
+  return null;
+}
+
+function guessIssuer(rows) {
+  const text = rows.slice(0, 15).map((row) => row.map(clean).join(' ')).join(' ');
+  if (/אמריקן אקספרס|amex/i.test(text)) return 'amex';
+  if (/ישראכרט|isracard|תאריך רכישה/i.test(text)) return 'isracard';
+  if (/קטגוריה/.test(text)) return 'max';
+  return /כאל|ענף|\bcal\b/i.test(text) ? 'cal' : 'other';
+}
+
 function extract(rows) {
+  let card = '';
   let columns = null;
   let skipped = 0;
   const transactions = [];
@@ -106,15 +128,18 @@ function extract(rows) {
     const row = raw.map(clean);
     const header = findColumns(row);
     if (header) { columns = header; continue; }
-    if (!columns) continue;
+    if (!columns) { card = cardInTitle(row) ?? card; continue; }
     const date = toDate(row[columns.date] ?? '');
     const merchant = (row[columns.merchant] ?? '').slice(0, 100);
     const amountText = row[columns.amount] ?? '';
+    if (!date) card = cardInTitle(row) ?? card; // the next card's table
     if (!date || !merchant || !amountText) continue; // totals, notes, pending charges
     const currency = row[columns.currency] ?? '';
     const amount = toAgorot(amountText);
     if (amount === null || (currency && !/₪|ש.{0,2}ח|שקל|ILS|NIS/i.test(currency))) { skipped++; continue; }
-    if (amount) transactions.push({ date, merchant, amount, category: row[columns.category] ?? '' });
+    if (amount) transactions.push({
+      date, merchant, amount, category: row[columns.category] ?? '', card: /\d{4}$/.exec(row[columns.card] ?? '')?.[0] ?? card,
+    });
   }
   return { found: Boolean(columns), transactions, skipped };
 }
@@ -140,15 +165,22 @@ export async function readStatement(file) {
 
   // Two identical purchases on one day are real, so each gets its own number.
   const seen = new Map();
-  const merchants = new Map();
+  const next = (key) => { seen.set(key, (seen.get(key) ?? 0) + 1); return seen.get(key); };
+  const groups = new Map();
   for (const t of transactions) {
     const base = `${t.date}|${t.merchant}|${t.amount}`;
-    const count = (seen.get(base) ?? 0) + 1;
-    seen.set(base, count);
-    const group = merchants.get(t.merchant) ?? { merchant: t.merchant, category: t.category, total: 0, transactions: [] };
+    const old = await sha256(`${base}|${next(base)}`);
+    const id = t.card ? await sha256(`${base}|${next(`${base}|${t.card}`)}|${t.card}`) : old;
+    const key = `${t.card}|${t.merchant}`;
+    const group = groups.get(key) ?? { card: t.card, merchant: t.merchant, category: t.category, total: 0, transactions: [] };
     group.total += t.amount;
-    group.transactions.push({ id: await sha256(`${base}|${count}`), amount: t.amount });
-    merchants.set(t.merchant, group);
+    group.transactions.push({ id, old, amount: t.amount });
+    groups.set(key, group);
   }
-  return { skipped, groups: [...merchants.values()].sort((a, b) => b.total - a.total) };
+  return {
+    skipped,
+    issuer: guessIssuer(rows),
+    cards: [...new Set(transactions.map((t) => t.card))],
+    groups: [...groups.values()].sort((a, b) => b.total - a.total),
+  };
 }

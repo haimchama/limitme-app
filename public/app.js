@@ -158,6 +158,7 @@ function topBar(name, nav) {
       tab('month', 'חודש', () => goTo(month)),
       tab('bills', 'חיובים', () => goTo(month, 'bills')),
       tab('funds', 'קופות', () => goTo(month, 'funds')),
+      tab('cards', 'כרטיסים', () => goTo(month, 'cards')),
       tab('year', 'שנה', () => loadYear(month.slice(0, 4)))),
     el('button', { type: 'button', className: 'account', onclick: showSettings }, `הגדרות · ${name}`),
     nav);
@@ -177,7 +178,7 @@ function monthBar() {
 }
 
 function render() {
-  if (view === 'bills') renderBills(); else if (view === 'funds') renderFunds(); else renderMonth();
+  if (view === 'bills') renderBills(); else if (view === 'funds') renderFunds(); else if (view === 'cards') renderCards(); else renderMonth();
 }
 
 function renderMonth() {
@@ -264,7 +265,7 @@ function renderBills() {
       },
     });
     return el('li', { className: e.actual !== null ? 'paid' : '' }, day,
-      el('span', { className: 'bill-name' }, e.name || 'ללא שם', el('small', {}, METHODS[e.method])),
+      el('span', { className: 'bill-name' }, e.name || 'ללא שם', el('small', {}, methodName(e))),
       el('span', { className: 'bill-status' }, status(e)),
       el('strong', {}, shekels(cost(e))));
   };
@@ -401,6 +402,120 @@ function renderFunds() {
   );
 }
 
+// ---------- cards ----------
+
+const ISSUERS = { isracard: 'ישראכרט', cal: 'כאל', max: 'מקס', amex: 'אמריקן אקספרס', other: 'אחר' };
+
+function editCard(card) {
+  const pick = (name, options, current) => el('select', { name },
+    ...options.map(([value, label]) => el('option', { value, selected: String(value) === String(current ?? '') }, label)));
+  const closed = el('input', { type: 'checkbox', checked: Boolean(card?.closed) });
+  const dialog = openDialog(card ? 'עריכת כרטיס' : 'כרטיס חדש',
+    form('שמירה', [
+      field('שם', { name: 'name', value: card?.name ?? '', maxLength: 60, placeholder: 'ויזה של הבית', autocomplete: 'off' }),
+      el('label', {}, el('span', {}, 'חברת אשראי'), pick('issuer', Object.entries(ISSUERS), card?.issuer)),
+      field('4 ספרות אחרונות', { name: 'last4', value: card?.last4 ?? '', required: false, inputMode: 'numeric', maxLength: 4, pattern: '[0-9]{4}', title: '4 ספרות', dir: 'ltr', autocomplete: 'off' }),
+      el('label', {}, el('span', {}, 'של מי'), pick('owner', [...state.users.map((u) => [u.id, u.name]), ['', 'משותף']], card?.owner_id)),
+      field('יום החיוב בחודש', { name: 'day', value: card?.day ?? '', required: false, inputMode: 'numeric', maxLength: 2, dir: 'ltr', autocomplete: 'off' }),
+      card ? el('label', { className: 'check' }, closed, el('span', {}, 'הכרטיס בוטל')) : null,
+    ].filter(Boolean), async (data) => {
+      await api(card ? `cards/${card.id}` : 'cards', 'POST', {
+        name: data.name, issuer: data.issuer, last4: data.last4.trim() || null,
+        owner_id: data.owner ? Number(data.owner) : null, day: data.day.trim() ? Number(data.day) : null, closed: closed.checked,
+      });
+      dialog.close();
+      await load();
+    }),
+    el('p', { className: 'tip' }, 'נשמרות רק 4 הספרות האחרונות. אל תכתבו כאן מספר כרטיס מלא.'));
+}
+
+function renderCards() {
+  document.title = `כרטיסים · ${monthName(month)}`;
+  app.className = 'month';
+  const open = state.cards.filter((c) => !c.closed);
+  const closed = state.cards.filter((c) => c.closed);
+  const totalOf = (id, m) => state.statements.find((s) => s.card_id === id && s.month === m)?.total;
+  const missing = open.filter((c) => totalOf(c.id, month) === undefined);
+  const loaded = state.statements.filter((s) => s.month === month).reduce((n, s) => n + s.total, 0);
+  const rows = state.entries.filter((e) => e.kind !== 'income' && e.method === 'card');
+  const line = (name, note, amount) => el('li', {}, el('span', {}, name, note ? el('small', {}, note) : null), el('strong', {}, shekels(amount)));
+  const cost = (e) => e.actual ?? e.planned ?? 0;
+
+  const chargeList = (charges) => {
+    const items = charges.map((c) => line(c.merchant, c.target ? `בשורה: ${c.target}` : 'לא שויך לשורה', c.amount));
+    return [
+      el('ul', { className: 'plain-list' }, ...items.slice(0, 6)),
+      items.length > 6 ? el('details', {}, el('summary', {}, `עוד ${items.length - 6} בתי עסק`), el('ul', { className: 'plain-list' }, ...items.slice(6))) : null];
+  };
+
+  const panel = (card) => {
+    const charges = state.charges.filter((c) => c.card_id === card.id);
+    const from = charges[0]?.month;
+    const seen = new Set(charges.map((c) => c.target));
+    // Only a statement of this very month can show that a row was not charged.
+    const absent = rows.filter((e) => e.card_id === card.id && !(from === month && seen.has(e.name)));
+    const months = Array.from({ length: 6 }, (_, i) => shiftMonth(month, i - 5));
+    const details = [ISSUERS[card.issuer], card.last4 && `מסתיים ב־${card.last4}`,
+      state.users.find((u) => u.id === card.owner_id)?.name ?? 'משותף', card.day && `יורד ב־${card.day} בחודש`].filter(Boolean);
+    return el('section', { className: 'panel' },
+      el('div', { className: 'fund-head' }, el('h2', {}, card.name),
+        el('button', { type: 'button', className: 'link', ariaLabel: `עריכת ${card.name}`, onclick: () => editCard(card) }, 'עריכה')),
+      el('p', { className: 'tip' }, details.join(', ')),
+      el('ul', { className: 'statements', 'aria-label': 'פירוטים שנטענו' }, ...months.map((m) => {
+        const has = totalOf(card.id, m) !== undefined;
+        return el('li', { className: has ? 'has' : '' },
+          el('button', { type: 'button', ariaLabel: `${monthName(m)}: ${has ? 'נטען' : 'חסר'}`, onclick: () => goTo(m, 'cards') },
+            new Date(`${m}-15T12:00:00`).toLocaleDateString('he-IL', { month: 'short' }), el('small', {}, has ? '✓ יש' : 'חסר')));
+      })),
+      ...(charges.length ? [
+        el('h3', {}, from === month ? `חויב החודש: ${shekels(totalOf(card.id, month))}` : `לפי הפירוט של ${monthName(from)}`),
+        ...chargeList(charges).filter(Boolean),
+      ] : [el('p', {}, 'עוד לא נטען פירוט לכרטיס הזה.')]),
+      ...(absent.length ? [
+        el('h3', {}, from === month ? 'רשום בטבלה, ולא נמצא בפירוט' : 'רשום בטבלה על הכרטיס הזה'),
+        el('ul', { className: 'plain-list' }, ...absent.map((e) => line(e.name || 'ללא שם', '', cost(e)))),
+      ] : []));
+  };
+
+  // Rows a statement already placed on a card need no choice.
+  const placed = new Set(state.charges.filter((c) => c.card_id && c.month === month).map((c) => c.target));
+  const loose = rows.filter((e) => !e.card_id && !placed.has(e.name));
+  const unknown = state.charges.filter((c) => c.card_id === 0);
+  const byMerchant = new Map();
+  for (const c of state.charges) {
+    const card = open.find((o) => o.id === c.card_id);
+    if (card) byMerchant.set(c.merchant, [...(byMerchant.get(c.merchant) ?? []), card.name]);
+  }
+  const doubled = [...byMerchant].filter(([, names]) => names.length > 1);
+
+  app.replaceChildren(
+    monthBar(),
+    el('section', { className: 'year-total' },
+      el('h2', {}, !open.length ? 'עוד אין כרטיסים' : loaded ? `בכרטיסים חויבו ${shekels(loaded)}` : 'עוד לא נטענו פירוטים לחודש הזה'),
+      el('p', {}, !open.length ? 'הוסיפו כרטיס, או טענו פירוט והכרטיס יזוהה ממנו כשאפשר.'
+        : missing.length ? `חסר פירוט של: ${missing.map((c) => c.name).join(', ')}.` : 'יש פירוט לכל הכרטיסים בחודש הזה.')),
+    el('div', { className: 'actions start' },
+      el('button', { type: 'button', className: 'primary', onclick: showImport }, 'טעינת פירוט אשראי'),
+      el('button', { type: 'button', className: 'plain', onclick: () => editCard(null) }, 'כרטיס חדש')),
+    ...(open.length ? [el('div', { className: 'funds' }, ...open.map(panel))] : []),
+    ...(open.length && loose.length ? [el('section', { className: 'panel' }, el('h2', {}, 'שורות אשראי בלי כרטיס'),
+      el('p', {}, 'בחרו על איזה כרטיס כל אחת יורדת.'),
+      el('ul', { className: 'plain-list match' }, ...loose.map((e) => el('li', {}, el('span', {}, e.name || 'ללא שם'), el('strong', {}, shekels(cost(e))),
+        methodSelect(e, `כרטיס עבור ${e.name || 'שורה ללא שם'}`, async (fields) => {
+          Object.assign(e, fields);
+          await save(() => api(`entries/${e.id}`, 'PATCH', fields));
+          if (view === 'cards') renderCards();
+        })))))] : []),
+    ...(doubled.length ? [el('section', { className: 'panel' }, el('h2', {}, 'מחויב ביותר מכרטיס אחד'),
+      el('ul', { className: 'plain-list' }, ...doubled.map(([merchant, names]) => el('li', {}, el('span', {}, merchant), el('span', {}, names.join(', '))))))] : []),
+    ...(unknown.length ? [el('section', { className: 'panel' }, el('h2', {}, 'פירוט שנטען בלי כרטיס'),
+      el('p', { className: 'tip' }, monthName(unknown[0].month)), ...chargeList(unknown).filter(Boolean))] : []),
+    ...(closed.length ? [el('section', { className: 'panel' }, el('h2', {}, 'כרטיסים שבוטלו'),
+      el('ul', { className: 'plain-list' }, ...closed.map((c) => el('li', {}, el('span', {}, cardName(c), el('small', {}, ISSUERS[c.issuer])),
+        el('button', { type: 'button', className: 'link', ariaLabel: `עריכת ${c.name}`, onclick: () => editCard(c) }, 'עריכה')))))] : []),
+  );
+}
+
 // ---------- card statement ----------
 
 const MISC = 'אשראי – שונות';
@@ -425,12 +540,12 @@ function showImport() {
   });
   const dialog = openDialog('טעינת פירוט אשראי',
     el('p', {}, `הורידו מהאתר של מקס, כאל או ישראכרט את פירוט החיובים כקובץ אקסל, ובחרו אותו כאן. הסכומים ייכנסו לעמודה "בפועל" של ${monthName(at)}.`),
-    el('p', { className: 'tip' }, 'הקובץ נקרא במכשיר שלכם ולא נשלח. נשמרים רק שם בית העסק והסכומים.'),
+    el('p', { className: 'tip' }, 'הקובץ נקרא במכשיר שלכם ולא נשלח. נשמרים רק 4 הספרות האחרונות של הכרטיס, שמות בתי העסק והסכומים.'),
     el('label', {}, el('span', {}, 'קובץ הפירוט'), file), error, holder);
   dialog.classList.add('settings', 'import');
 }
 
-function matchForm({ groups, skipped }, rules, at, close) {
+function matchForm({ groups, skipped, cards, issuer }, rules, at, close) {
   const rows = state.entries.filter((e) => e.kind !== 'income' && e.name);
   const lower = (value) => value.toLowerCase();
   const guess = ({ merchant, category }) => {
@@ -449,18 +564,38 @@ function matchForm({ groups, skipped }, rules, at, close) {
     return { group, select, ownName: chosen === 'own' ? rules.get(group.merchant) : group.merchant };
   });
   const replace = el('input', { type: 'checkbox' });
+  // One choice per card found in the file; '' stands for "the file does not say".
+  const cardPicks = new Map(cards.map((last4) => {
+    const known = last4 && state.cards.find((c) => c.last4 === last4);
+    const chosen = known ? String(known.id) : last4 ? 'new' : '';
+    const option = (value, text) => el('option', { value, selected: value === chosen }, text);
+    return [last4, el('select', { ariaLabel: last4 ? `הכרטיס שמסתיים ב־${last4}` : 'הכרטיס של הפירוט' },
+      option('', 'בלי כרטיס'), ...state.cards.filter((c) => !c.closed || c === known).map((c) => option(String(c.id), cardName(c))),
+      option('new', last4 ? `כרטיס חדש: ${ISSUERS[issuer]} ${last4}` : `כרטיס חדש: ${ISSUERS[issuer]}`))];
+  }));
   const created = new Map(); // kept between retries, so no row is added twice
 
   return form('טעינה לטבלה', [
     el('p', {}, `${groups.length} בתי עסק. בחרו לכל אחד לאיזו שורה הוא שייך, והבחירה תיזכר לפעם הבאה.${skipped ? ` ${skipped} חיובים שאינם בשקלים לא ייטענו.` : ''}`),
+    ...[...cardPicks].map(([last4, select]) => el('label', {}, el('span', {}, last4 ? `הכרטיס שמסתיים ב־${last4}` : 'לא זוהה כרטיס בקובץ. של איזה כרטיס הפירוט?'), select)),
     el('ul', { className: 'plain-list match' }, ...picks.map(({ group, select }) => el('li', {},
-      el('span', {}, group.merchant, el('small', {}, group.transactions.length === 1 ? 'חיוב אחד' : `${group.transactions.length} חיובים`)),
+      el('span', {}, group.merchant, el('small', {}, `${group.transactions.length === 1 ? 'חיוב אחד' : `${group.transactions.length} חיובים`}${cards.length > 1 && group.card ? `, כרטיס ${group.card}` : ''}`)),
       el('strong', {}, shekels(group.total)), select))),
     el('label', { className: 'check' }, replace, el('span', {}, 'להחליף את מה שכבר רשום בפועל בשורות האלה, במקום להוסיף לו')),
   ], async () => {
     const existing = new Map(rows.map((e) => [e.name, e.id]));
     const transactions = [];
     const merchants = [];
+    if (!picks.some(({ select }) => select.value)) throw new Error('עוד לא נבחרה שורה לאף בית עסק');
+    const cardIds = new Map();
+    for (const [last4, select] of cardPicks) {
+      if (select.value === 'new') {
+        const { id } = await api('cards', 'POST', { name: `${ISSUERS[issuer]}${last4 ? ` ${last4}` : ''}`, issuer, last4: last4 || null });
+        // A retry must reuse this card instead of adding another.
+        select.append(el('option', { value: String(id), selected: true }, 'הכרטיס החדש'));
+      }
+      cardIds.set(last4, Number(select.value) || null);
+    }
     for (const { group, select, ownName } of picks) {
       let target = '';
       if (select.value) {
@@ -470,15 +605,14 @@ function matchForm({ groups, skipped }, rules, at, close) {
           target = select.value === 'misc' ? MISC : ownName;
           entry = existing.get(target) ?? created.get(target);
           if (!entry) {
-            entry = (await api('entries', 'POST', { month: at, kind: 'variable', name: target, method: 'card', payer_id: defaultPayer() })).id;
+            entry = (await api('entries', 'POST', { month: at, kind: 'variable', name: target, method: 'card', card_id: cardIds.get(group.card), payer_id: defaultPayer() })).id;
             created.set(target, entry);
           }
         }
         transactions.push(...group.transactions.map((t) => ({ ...t, entry })));
       }
-      merchants.push({ merchant: group.merchant, target, total: group.total });
+      merchants.push({ merchant: group.merchant, target, total: group.total, card: cardIds.get(group.card) ?? 0 });
     }
-    if (!transactions.length) throw new Error('עוד לא נבחרה שורה לאף בית עסק');
     const { added } = await api('import', 'POST', { month: at, transactions, merchants, replace: replace.checked });
     close();
     await load();
@@ -626,6 +760,29 @@ function renderSection(kind) {
     el('button', { type: 'button', className: 'add', onclick: (event) => addRow(kind, body, event.currentTarget) }, `+ ${info.add}`));
 }
 
+const cardName = (card) => (card.last4 && !card.name.includes(card.last4) ? `${card.name} ${card.last4}` : card.name);
+const methodName = (e) => {
+  const card = e.method === 'card' && state.cards.find((c) => c.id === e.card_id);
+  return card ? cardName(card) : METHODS[e.method];
+};
+
+// Each card is offered as its own payment method.
+function methodSelect(entry, ariaLabel, update) {
+  const current = entry.method === 'card' && entry.card_id ? `card:${entry.card_id}` : entry.method;
+  const cards = state.cards.filter((c) => !c.closed || c.id === entry.card_id);
+  const options = [
+    ['debit', METHODS.debit], ['card', cards.length ? 'אשראי, בלי כרטיס' : METHODS.card],
+    ...cards.map((c) => [`card:${c.id}`, cardName(c)]), ['cash', METHODS.cash]];
+  const select = el('select', {
+    ariaLabel,
+    onchange: () => {
+      const [method, id] = select.value.split(':');
+      update({ method, card_id: id ? Number(id) : null });
+    },
+  }, ...options.map(([value, text]) => el('option', { value, selected: value === current }, text)));
+  return select;
+}
+
 function renderRow(entry) {
   const info = SECTIONS[entry.kind];
   const label = (what) => `${what}${entry.name ? `, ${entry.name}` : ''}`;
@@ -639,8 +796,7 @@ function renderRow(entry) {
     type: 'text', value: entry.name, maxLength: 120, placeholder: info.hint, ariaLabel: 'שם', autocomplete: 'off',
     onchange: () => update({ name: name.value.trim() }),
   });
-  const method = el('select', { ariaLabel: label('אמצעי תשלום'), onchange: () => update({ method: method.value }) },
-    ...Object.entries(METHODS).map(([value, text]) => el('option', { value, selected: value === entry.method }, text)));
+  const method = methodSelect(entry, label('אמצעי תשלום'), update);
   const payer = el('select', {
     ariaLabel: label(info.who),
     onchange: () => update({ payer_id: payer.value ? Number(payer.value) : null }),
@@ -912,7 +1068,7 @@ function choices(title, key, options, after) {
 function download(name, entries, users) {
   const who = (id) => users.find((u) => u.id === id)?.name ?? 'משותף';
   const money = (n) => (n === null ? '' : (n / 100).toFixed(2));
-  const rows = entries.map((e) => [e.month, SECTIONS[e.kind].title, e.name, e.kind === 'income' ? '' : METHODS[e.method], who(e.payer_id),
+  const rows = entries.map((e) => [e.month, SECTIONS[e.kind].title, e.name, e.kind === 'income' ? '' : methodName(e), who(e.payer_id),
     money(e.planned), money(e.carried ?? 0), money(e.actual), money(difference(e))]);
   const csv = toCsv([['חודש', 'סוג', 'שם', 'אמצעי תשלום', 'מי', 'תכנון', 'יתרה מחודש קודם', 'בפועל', 'הפרש'], ...rows]);
   const link = el('a', { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })), download: name });

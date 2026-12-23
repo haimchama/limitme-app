@@ -156,6 +156,12 @@ dialog h2 { margin-bottom: 1rem; }
 .fund-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 .fund .actions { justify-content: start; flex-wrap: wrap; gap: .5rem; }
 .new-fund { justify-self: start; }
+.actions.start { justify-content: start; flex-wrap: wrap; gap: .6rem; margin: 0; }
+.panel h3 { font-size: 1.05rem; font-weight: 700; margin-top: .6rem; }
+.statements { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(6, 1fr); gap: .3rem; }
+.statements button { width: 100%; min-height: 48px; padding: .15rem 0; border: 1px dashed var(--soft); border-radius: 6px; background: none; font-size: .9rem; }
+.statements small { display: block; font-size: .8rem; color: var(--soft); }
+.statements .has button { border: 1px solid transparent; background: var(--good-wash); } .statements .has small { color: var(--good); }
 .link.bad { color: var(--bad); }
 form select { width: 100%; min-height: 46px; padding: .4rem .7rem; border: 1px solid var(--soft); border-radius: 6px; background: var(--sheet); }
 form .check input { width: 20px; min-height: 20px; flex: none; }
@@ -208,7 +214,7 @@ details summary { cursor: pointer; min-height: 44px; display: list-item; line-he
 @media (max-width: 720px) {
   .month { padding-inline: .75rem; gap: 1.5rem; }
   .top { grid-template-columns: 1fr; } .top h1 { display: none; } .top .account { grid-row: 1; } .top .tabs { grid-row: 2; } .tabs button { flex: 1; } .top .months { gap: 0; }
-  .months strong { font-size: 1.35rem; min-width: 9rem; } .top .tabs button { padding: 0 .4rem; }
+  .months strong { font-size: 1.35rem; min-width: 9rem; } .top .tabs button { padding: 0 .15rem; font-size: .95rem; }
   .splits { padding: .9rem 1.1rem; gap: .8rem; flex-direction: column; }
   #summary { grid-template-columns: 1fr; }
   .verdict { padding: 1.1rem; } .balance { margin: .75rem 1.1rem; width: calc(100% - 2.2rem); }

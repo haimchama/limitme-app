@@ -103,12 +103,20 @@ async function cleanFields(db, body) {
     if (day !== null && !(Number.isInteger(day) && day >= 1 && day <= 31)) fail(400, 'יום בחודש הוא מספר בין 1 ל־31');
     out.day = day;
   }
+  if ('card_id' in body) {
+    if (body.card_id !== null) {
+      const found = Number.isInteger(body.card_id)
+        && await db.prepare('SELECT 1 FROM cards WHERE id = ?').bind(body.card_id).first();
+      if (!found) fail(400, 'כרטיס לא מוכר');
+    }
+    out.card_id = body.card_id;
+  }
   if ('rollover' in body) out.rollover = body.rollover ? 1 : 0;
   if (Number.isInteger(body.position)) out.position = body.position;
   return out;
 }
 
-const COLUMNS = 'id, month, kind, name, method, payer_id, planned, actual, position, day, rollover, prev_id';
+const COLUMNS = 'id, month, kind, name, method, payer_id, planned, actual, position, day, rollover, prev_id, card_id';
 
 // `carried` is worked out on every read, so late edits to an earlier month
 // still reach the later ones. A row that was never filled in carries nothing.
@@ -122,6 +130,20 @@ const entriesWith = (tail) => `WITH RECURSIVE chain (id, carried) AS (
   )
   SELECT ${COLUMNS.split(', ').map((c) => `e.${c}`).join(', ')}, chain.carried
   FROM entries e JOIN chain ON chain.id = e.id ${tail}`;
+
+const ISSUERS = ['isracard', 'cal', 'max', 'amex', 'other'];
+async function cleanCard(db, body) {
+  const name = text(body.name, 60);
+  const { issuer, last4 = null, owner_id: owner = null, day = null } = body;
+  if (!name) fail(400, 'חסר שם לכרטיס');
+  if (!ISSUERS.includes(issuer)) fail(400, 'חברת אשראי לא מוכרת');
+  if (last4 !== null && !/^\d{4}$/.test(last4)) fail(400, 'צריך בדיוק 4 ספרות אחרונות');
+  if (day !== null && !(Number.isInteger(day) && day >= 1 && day <= 31)) fail(400, 'יום החיוב הוא מספר בין 1 ל־31');
+  if (owner !== null && !(Number.isInteger(owner) && await db.prepare('SELECT 1 FROM users WHERE id = ?').bind(owner).first())) {
+    fail(400, 'בעל הכרטיס לא מוכר');
+  }
+  return [name, issuer, last4, owner, day, body.closed ? 1 : 0];
+}
 
 const FUND_KINDS = ['annual', 'saving', 'emergency'];
 function cleanFund(body) {
@@ -202,7 +224,7 @@ async function privateRoutes(db, request, path, body, user) {
   if (method === 'GET' && path === '/api/state') {
     const month = new URL(request.url).searchParams.get('month') ?? '';
     if (!MONTH.test(month)) fail(400, 'חודש לא תקין');
-    const [users, entries, previous, goal, funds, repeating] = await db.batch([
+    const [users, entries, previous, goal, funds, repeating, cards, charges, statements] = await db.batch([
       db.prepare('SELECT id, name FROM users ORDER BY id'),
       db.prepare(entriesWith('WHERE e.month = ? ORDER BY e.position, e.id')).bind(month),
       db.prepare('SELECT MAX(month) month FROM entries WHERE month < ?').bind(month),
@@ -214,15 +236,23 @@ async function privateRoutes(db, request, path, body, user) {
           COALESCE(SUM(CASE WHEN m.month = ?1 THEN m.amount END), 0) net
         FROM funds f LEFT JOIN fund_moves m ON m.fund_id = f.id GROUP BY f.id ORDER BY f.id`).bind(month),
       // Same shop, same amount, two statements in a row: probably a subscription.
-      db.prepare(`SELECT c.merchant, c.amount FROM merchant_months c
-        JOIN merchant_months p ON p.merchant = c.merchant AND p.amount = c.amount
+      db.prepare(`SELECT c.merchant, c.amount FROM card_charges c
+        JOIN card_charges p ON p.card_id = c.card_id AND p.merchant = c.merchant AND p.amount = c.amount
           AND p.month = strftime('%Y-%m', c.month || '-01', '-1 month')
-        WHERE c.month = (SELECT MAX(month) FROM merchant_months WHERE month <= ?) AND c.amount > 0
+        WHERE c.month = (SELECT MAX(month) FROM card_charges n WHERE n.card_id = c.card_id AND n.month <= ?) AND c.amount > 0
         ORDER BY c.amount DESC`).bind(month),
+      db.prepare('SELECT id, name, issuer, last4, owner_id, day, closed FROM cards ORDER BY closed, id'),
+      // The newest statement of each card, up to this month.
+      db.prepare(`SELECT c.card_id, c.merchant, c.month, c.amount, c.target FROM card_charges c
+        WHERE c.month = (SELECT MAX(month) FROM card_charges n WHERE n.card_id = c.card_id AND n.month <= ?)
+        ORDER BY c.amount DESC`).bind(month),
+      db.prepare(`SELECT card_id, month, SUM(amount) total FROM card_charges
+        WHERE month <= ?1 AND month > strftime('%Y-%m', ?1 || '-01', '-6 months') GROUP BY card_id, month`).bind(month),
     ]);
     return json({
       me: user.id, username: user.username, goal: goal.results[0] ? Number(goal.results[0].value) : null, month,
       users: users.results, entries: entries.results, previous: previous.results[0].month, funds: funds.results, repeating: repeating.results,
+      cards: cards.results, charges: charges.results, statements: statements.results,
     });
   }
 
@@ -284,8 +314,8 @@ async function privateRoutes(db, request, path, body, user) {
   if (method === 'POST' && path === '/api/copy') {
     if (!MONTH.test(body.month ?? '')) fail(400, 'חודש לא תקין');
     // One statement, so both of you pressing at once still copies once.
-    await db.prepare(`INSERT INTO entries (month, kind, name, method, payer_id, planned, position, day, rollover, prev_id)
-      SELECT ?1, kind, name, method, payer_id, planned, position, day, rollover, id FROM entries
+    await db.prepare(`INSERT INTO entries (month, kind, name, method, payer_id, planned, position, day, rollover, prev_id, card_id)
+      SELECT ?1, kind, name, method, payer_id, planned, position, day, rollover, id, card_id FROM entries
       WHERE month = (SELECT MAX(month) FROM entries WHERE month < ?1)
         AND NOT EXISTS (SELECT 1 FROM entries WHERE month = ?1)
       ORDER BY position, id`).bind(body.month).run();
@@ -294,16 +324,26 @@ async function privateRoutes(db, request, path, body, user) {
 
   if (method === 'POST' && path === '/api/entries') {
     if (!MONTH.test(body.month ?? '') || !KINDS.includes(body.kind)) fail(400, 'שורה לא תקינה');
-    const f = { name: '', method: 'debit', payer_id: null, planned: null, actual: null, day: null, rollover: 0, ...await cleanFields(db, body) };
-    const row = await db.prepare(`INSERT INTO entries (month, kind, name, method, payer_id, planned, actual, position, day, rollover, prev_id, id)
+    const f = { name: '', method: 'debit', payer_id: null, planned: null, actual: null, day: null, rollover: 0, card_id: null, ...await cleanFields(db, body) };
+    const row = await db.prepare(`INSERT INTO entries (month, kind, name, method, payer_id, planned, actual, position, day, rollover, prev_id, id, card_id)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7,
-        COALESCE(?8, (SELECT COALESCE(MAX(position), 0) + 1 FROM entries WHERE month = ?1 AND kind = ?2)), ?9, ?10, ?11, ?12)
+        COALESCE(?8, (SELECT COALESCE(MAX(position), 0) + 1 FROM entries WHERE month = ?1 AND kind = ?2)), ?9, ?10, ?11, ?12, ?13)
       RETURNING ${COLUMNS}`)
       .bind(body.month, body.kind, f.name, f.method, f.payer_id, f.planned, f.actual, f.position ?? null,
         f.day, f.rollover, Number.isInteger(body.prev_id) ? body.prev_id : null,
         // An undone delete returns with its old id, so its links still hold.
-        Number.isInteger(body.id) && body.id > 0 ? body.id : null).first();
+        Number.isInteger(body.id) && body.id > 0 ? body.id : null, f.card_id).first();
     return json(row, 201);
+  }
+
+  const card = /^\/api\/cards(?:\/(\d+))?$/.exec(path);
+  if (card && method === 'POST') {
+    const values = await cleanCard(db, body);
+    const row = card[1]
+      ? await db.prepare('UPDATE cards SET name = ?, issuer = ?, last4 = ?, owner_id = ?, day = ?, closed = ? WHERE id = ? RETURNING id')
+        .bind(...values, Number(card[1])).first()
+      : await db.prepare('INSERT INTO cards (name, issuer, last4, owner_id, day, closed) VALUES (?, ?, ?, ?, ?, ?) RETURNING id').bind(...values).first();
+    return row ? json(row) : fail(404, 'הכרטיס לא נמצא');
   }
 
   if (method === 'POST' && path === '/api/funds') {
@@ -359,14 +399,18 @@ async function privateRoutes(db, request, path, body, user) {
     }
     const batch = random(8);
     const rows = JSON.stringify(transactions);
-    const shops = JSON.stringify(merchants.map((m) => ({ merchant: text(m.merchant, 100), target: text(m.target, 120), total: m.total })));
+    const shops = JSON.stringify(merchants.map((m) => ({
+      merchant: text(m.merchant, 100), target: text(m.target, 120), total: m.total, card: Number.isInteger(m.card) ? m.card : 0,
+    })));
     // json_each keeps this a fixed number of queries however long the file is.
     const field = (name) => `json_extract(value, '$.${name}')`;
     const results = await db.batch([
       db.prepare('DELETE FROM card_tx WHERE entry_id NOT IN (SELECT id FROM entries)'),
       db.prepare(`INSERT OR IGNORE INTO card_tx (id, entry_id, amount, batch)
         SELECT ${field('id')}, ${field('entry')}, ${field('amount')}, ?2 FROM json_each(?1)
-        WHERE ${field('entry')} IN (SELECT id FROM entries WHERE month = ?3 AND kind <> 'income')`).bind(rows, batch, month),
+        WHERE ${field('entry')} IN (SELECT id FROM entries WHERE month = ?3 AND kind <> 'income')
+          -- Imports from before cards existed used a fingerprint without the card.
+          AND COALESCE(${field('old')}, '') NOT IN (SELECT id FROM card_tx)`).bind(rows, batch, month),
       replace
         ? db.prepare(`UPDATE entries SET actual = MAX(0, (SELECT SUM(amount) FROM card_tx WHERE entry_id = entries.id))
             WHERE month = ?2 AND id IN (SELECT ${field('entry')} FROM json_each(?1)) AND id IN (SELECT entry_id FROM card_tx)`).bind(rows, month)
@@ -374,8 +418,10 @@ async function privateRoutes(db, request, path, body, user) {
             WHERE id IN (SELECT entry_id FROM card_tx WHERE batch = ?1)`).bind(batch),
       db.prepare(`INSERT INTO merchant_rules (merchant, target) SELECT ${field('merchant')}, ${field('target')} FROM json_each(?1)
         WHERE ${field('target')} <> '' ON CONFLICT (merchant) DO UPDATE SET target = excluded.target`).bind(shops),
-      db.prepare(`INSERT INTO merchant_months (merchant, month, amount) SELECT ${field('merchant')}, ?2, ${field('total')} FROM json_each(?1)
-        WHERE true ON CONFLICT (merchant, month) DO UPDATE SET amount = excluded.amount`).bind(shops, month),
+      db.prepare(`INSERT INTO card_charges (card_id, merchant, month, amount, target)
+        SELECT ${field('card')}, ${field('merchant')}, ?2, ${field('total')}, ${field('target')} FROM json_each(?1)
+        WHERE ${field('card')} = 0 OR ${field('card')} IN (SELECT id FROM cards)
+        ON CONFLICT (card_id, merchant, month) DO UPDATE SET amount = excluded.amount, target = excluded.target`).bind(shops, month),
       db.prepare('SELECT COUNT(*) n FROM card_tx WHERE batch = ?').bind(batch),
     ]);
     return json({ added: results[5].results[0].n });
