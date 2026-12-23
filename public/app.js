@@ -161,7 +161,8 @@ function topBar(name, nav) {
       tab('cards', 'כרטיסים', () => goTo(month, 'cards')),
       tab('year', 'שנה', () => loadYear(month.slice(0, 4)))),
     el('button', { type: 'button', className: 'account', onclick: showSettings }, `הגדרות · ${name}`),
-    nav);
+    nav,
+    el('button', { type: 'button', className: 'primary ask', onclick: showChat }, 'שאלו את Claude'));
 }
 
 const stepper = (label, previous, next, extra) => el('nav', { className: 'months', 'aria-label': 'מעבר בין תקופות' },
@@ -514,6 +515,119 @@ function renderCards() {
       el('ul', { className: 'plain-list' }, ...closed.map((c) => el('li', {}, el('span', {}, cardName(c), el('small', {}, ISSUERS[c.issuer])),
         el('button', { type: 'button', className: 'link', ariaLabel: `עריכת ${c.name}`, onclick: () => editCard(c) }, 'עריכה')))))] : []),
   );
+}
+
+// ---------- chat with Claude ----------
+
+// Lives only in this page: leaving the app or refreshing starts a new chat.
+let talk = [];
+let talkBusy = false; // outlives the window, which can be closed and reopened while waiting
+let drawTalk = () => {};
+
+const EXAMPLES = ['כמה עוד נשאר לנו להוציא החודש?', 'על מה הוצאנו יותר מהמתוכנן?', 'איפה אפשר לחסוך?'];
+
+function showChat() {
+  const log = el('div', { className: 'chat-log', role: 'log', 'aria-label': 'השיחה' });
+  const error = el('p', { className: 'error', role: 'alert' });
+  const input = el('textarea', {
+    rows: 2, maxLength: 4000, ariaLabel: 'הודעה ל־Claude', placeholder: 'שאלה או בקשה, למשל: תוסיף דלק 300 ₪',
+    onkeydown: (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(input.value); }
+    },
+  });
+  const button = el('button', { className: 'primary' }, 'שליחה');
+  const box = el('form', { className: 'chat-form', onsubmit: (event) => { event.preventDefault(); send(input.value); } }, input, button);
+  const conversation = talk; // a chat cleared while waiting must not get the old answer
+  const draw = () => {
+    button.disabled = talkBusy;
+    log.replaceChildren(
+      ...(talk.length ? [] : [
+        el('p', {}, 'אפשר לשאול על התקציב, או לבקש להוסיף ולשנות. שום שינוי לא מתבצע בלי אישור שלך.'),
+        ...EXAMPLES.map((text) => el('button', { type: 'button', className: 'plain', onclick: () => send(text) }, text)),
+        el('p', { className: 'tip' }, 'כדי לענות, נתוני התקציב הדרושים והשמות הפרטיים שלכם נשלחים ל־Anthropic, החברה של Claude. סיסמאות לא נשלחות.')]),
+      ...talk.flatMap((m) => [
+        el('p', { className: `bubble ${m.role}`, dir: 'auto' }, m.text),
+        ...(m.proposals?.length ? [proposalCard(m, draw)] : [])]),
+      ...(talkBusy ? [el('p', { className: 'tip', role: 'status' }, 'Claude בודק. זה יכול לקחת עד דקה…')] : []));
+    log.scrollTop = log.scrollHeight;
+  };
+
+  async function send(text) {
+    if (talkBusy || !text.trim()) return;
+    talkBusy = true;
+    error.textContent = '';
+    const message = { role: 'user', text: text.trim(), note: proposalNote() };
+    talk.push(message);
+    input.value = '';
+    draw();
+    try {
+      let recent = talk.slice(-20);
+      recent = recent.slice(recent.findIndex((m) => m.role === 'user'));
+      const answer = await api('chat', 'POST', { month, messages: recent.map((m) => ({ role: m.role, text: (m.note ?? '') + m.text })) });
+      conversation.push({ role: 'assistant', text: answer.text, proposals: answer.proposals.map((p) => ({ ...p, status: 'waiting' })) });
+    } catch (problem) {
+      if (problem.status === 401) { showLogin('פג תוקף ההתחברות. היכנסו שוב'); return; }
+      conversation.splice(conversation.indexOf(message), 1);
+      input.value ||= message.text;
+      error.textContent = problem.message;
+    } finally {
+      talkBusy = false;
+      drawTalk();
+    }
+  }
+
+  const dialog = el('dialog', { className: 'chat', ariaLabel: 'שיחה עם Claude', onclose: () => dialog.remove() },
+    el('div', { className: 'fund-head' }, el('h2', {}, 'שיחה עם Claude'),
+      el('button', { type: 'button', className: 'link', onclick: () => dialog.close() }, 'סגירה')),
+    log, error, box);
+  document.body.append(dialog);
+  dialog.showModal();
+  drawTalk = draw;
+  draw();
+  input.focus();
+}
+
+// Tells Claude, on the next message, what became of its last proposals.
+function proposalNote() {
+  const last = talk.at(-1)?.proposals ?? [];
+  const words = { waiting: 'not approved yet', done: 'approved and done', declined: 'declined', failed: 'failed' };
+  return last.length ? `<app_note>${last.map((p) => `${p.label}: ${words[p.status]}`).join('\n')}</app_note>\n` : '';
+}
+
+function proposalCard(message, draw) {
+  const { proposals } = message;
+  const words = { done: '✓ בוצע', declined: 'לא בוצע', failed: 'נכשל' };
+  const waiting = proposals.filter((p) => p.status === 'waiting');
+  const approve = el('button', {
+    type: 'button', className: waiting.some((p) => p.danger) ? 'primary danger' : 'primary',
+    onclick: async () => {
+      if (message.running) return;
+      message.running = true;
+      approve.disabled = decline.disabled = true;
+      edits++;
+      for (const p of waiting) {
+        try {
+          await api(p.path, p.method, p.body);
+          p.status = 'done';
+        } catch (problem) {
+          p.status = 'failed';
+          p.problem = problem.message;
+        }
+      }
+      message.running = false;
+      draw();
+      if (view === 'year') await loadYear(year?.year); else await load();
+    },
+  }, waiting.length > 1 ? `אישור ${waiting.length} השינויים` : 'אישור');
+  const decline = el('button', {
+    type: 'button', className: 'plain',
+    onclick: () => { for (const p of waiting) p.status = 'declined'; draw(); },
+  }, 'לא לבצע');
+  if (message.running) approve.disabled = decline.disabled = true;
+  return el('div', { className: 'proposal' },
+    el('ul', { className: 'plain-list' }, ...proposals.map((p) => el('li', {}, el('span', { className: p.danger ? 'bad' : '' }, p.label),
+      words[p.status] ? el('small', { className: p.status === 'done' ? 'good' : p.status === 'failed' ? 'bad' : '' }, p.problem ? `נכשל: ${p.problem}` : words[p.status]) : null))),
+    waiting.length ? el('div', { className: 'actions start' }, approve, decline) : null);
 }
 
 // ---------- card statement ----------
@@ -1010,6 +1124,7 @@ function gate(title, intro, ...content) {
   query = '';
   onlyOpen = false;
   state = null;
+  talk = [];
   retries.clear();
   failed = 0;
   document.title = 'הוצאות הבית';

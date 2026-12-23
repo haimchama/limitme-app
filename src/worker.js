@@ -1,3 +1,5 @@
+import { chat } from './chat.js';
+
 const SESSION_DAYS = 90;
 const WINDOW_MS = 15 * 60 * 1000;
 const KINDS = ['fixed', 'variable', 'income'];
@@ -218,42 +220,66 @@ async function setPassword(db, userId, key) {
   ]);
 }
 
-async function privateRoutes(db, request, path, body, user) {
+async function readMonth(db, month) {
+  const [users, entries, previous, goal, funds, repeating, cards, charges, statements] = await db.batch([
+    db.prepare('SELECT id, name FROM users ORDER BY id'),
+    db.prepare(entriesWith('WHERE e.month = ? ORDER BY e.position, e.id')).bind(month),
+    db.prepare('SELECT MAX(month) month FROM entries WHERE month < ?').bind(month),
+    db.prepare("SELECT value FROM settings WHERE key = 'goal'"),
+    db.prepare(`SELECT f.id, f.name, f.kind, f.target, f.monthly, f.due, f.closed,
+        COALESCE(SUM(m.amount), 0) saved,
+        COALESCE(SUM(CASE WHEN m.month < ?1 THEN m.amount END), 0) earlier,
+        COALESCE(SUM(CASE WHEN m.month = ?1 AND m.amount > 0 THEN m.amount END), 0) deposited,
+        COALESCE(SUM(CASE WHEN m.month = ?1 THEN m.amount END), 0) net
+      FROM funds f LEFT JOIN fund_moves m ON m.fund_id = f.id GROUP BY f.id ORDER BY f.id`).bind(month),
+    // Same shop, same amount, two statements in a row: probably a subscription.
+    db.prepare(`SELECT c.merchant, c.amount FROM card_charges c
+      JOIN card_charges p ON p.card_id = c.card_id AND p.merchant = c.merchant AND p.amount = c.amount
+        AND p.month = strftime('%Y-%m', c.month || '-01', '-1 month')
+      WHERE c.month = (SELECT MAX(month) FROM card_charges n WHERE n.card_id = c.card_id AND n.month <= ?) AND c.amount > 0
+      ORDER BY c.amount DESC`).bind(month),
+    db.prepare('SELECT id, name, issuer, last4, owner_id, day, closed FROM cards ORDER BY closed, id'),
+    // The newest statement of each card, up to this month.
+    db.prepare(`SELECT c.card_id, c.merchant, c.month, c.amount, c.target FROM card_charges c
+      WHERE c.month = (SELECT MAX(month) FROM card_charges n WHERE n.card_id = c.card_id AND n.month <= ?)
+      ORDER BY c.amount DESC`).bind(month),
+    db.prepare(`SELECT card_id, month, SUM(amount) total FROM card_charges
+      WHERE month <= ?1 AND month > strftime('%Y-%m', ?1 || '-01', '-6 months') GROUP BY card_id, month`).bind(month),
+  ]);
+  return {
+    goal: goal.results[0] ? Number(goal.results[0].value) : null,
+    users: users.results, entries: entries.results, previous: previous.results[0].month, funds: funds.results, repeating: repeating.results,
+    cards: cards.results, charges: charges.results, statements: statements.results,
+  };
+}
+
+async function readHistory(db, from, to) {
+  const [entries, charges, cards] = await db.batch([
+    db.prepare(entriesWith('WHERE e.month BETWEEN ? AND ? ORDER BY e.month, e.kind, e.position, e.id')).bind(from, to),
+    db.prepare('SELECT card_id, month, merchant, amount, target FROM card_charges WHERE month BETWEEN ? AND ? ORDER BY month, card_id, amount DESC').bind(from, to),
+    db.prepare('SELECT id, name, issuer, last4, owner_id, day, closed FROM cards ORDER BY id'),
+  ]);
+  return { entries: entries.results, charges: charges.results, cards: cards.results };
+}
+
+async function privateRoutes(env, request, path, body, user) {
+  const db = env.DB;
   const { method } = request;
+
+  if (method === 'POST' && path === '/api/chat') {
+    const bucket = `chat:${user.id}`;
+    const now = Date.now();
+    await db.prepare('DELETE FROM attempts WHERE at < ?').bind(now - WINDOW_MS).run();
+    await db.prepare('INSERT INTO attempts (bucket, at) VALUES (?, ?)').bind(bucket, now).run();
+    const { n } = await db.prepare('SELECT COUNT(*) n FROM attempts WHERE bucket = ?').bind(bucket).first();
+    if (n > 40) fail(429, 'יותר מדי הודעות. נסו שוב בעוד רבע שעה');
+    return json(await chat({ env, user, body, helpers: { MONTH, fail, readMonth, readHistory, cleanFields, cleanFund, cleanCard } }));
+  }
 
   if (method === 'GET' && path === '/api/state') {
     const month = new URL(request.url).searchParams.get('month') ?? '';
     if (!MONTH.test(month)) fail(400, 'חודש לא תקין');
-    const [users, entries, previous, goal, funds, repeating, cards, charges, statements] = await db.batch([
-      db.prepare('SELECT id, name FROM users ORDER BY id'),
-      db.prepare(entriesWith('WHERE e.month = ? ORDER BY e.position, e.id')).bind(month),
-      db.prepare('SELECT MAX(month) month FROM entries WHERE month < ?').bind(month),
-      db.prepare("SELECT value FROM settings WHERE key = 'goal'"),
-      db.prepare(`SELECT f.id, f.name, f.kind, f.target, f.monthly, f.due, f.closed,
-          COALESCE(SUM(m.amount), 0) saved,
-          COALESCE(SUM(CASE WHEN m.month < ?1 THEN m.amount END), 0) earlier,
-          COALESCE(SUM(CASE WHEN m.month = ?1 AND m.amount > 0 THEN m.amount END), 0) deposited,
-          COALESCE(SUM(CASE WHEN m.month = ?1 THEN m.amount END), 0) net
-        FROM funds f LEFT JOIN fund_moves m ON m.fund_id = f.id GROUP BY f.id ORDER BY f.id`).bind(month),
-      // Same shop, same amount, two statements in a row: probably a subscription.
-      db.prepare(`SELECT c.merchant, c.amount FROM card_charges c
-        JOIN card_charges p ON p.card_id = c.card_id AND p.merchant = c.merchant AND p.amount = c.amount
-          AND p.month = strftime('%Y-%m', c.month || '-01', '-1 month')
-        WHERE c.month = (SELECT MAX(month) FROM card_charges n WHERE n.card_id = c.card_id AND n.month <= ?) AND c.amount > 0
-        ORDER BY c.amount DESC`).bind(month),
-      db.prepare('SELECT id, name, issuer, last4, owner_id, day, closed FROM cards ORDER BY closed, id'),
-      // The newest statement of each card, up to this month.
-      db.prepare(`SELECT c.card_id, c.merchant, c.month, c.amount, c.target FROM card_charges c
-        WHERE c.month = (SELECT MAX(month) FROM card_charges n WHERE n.card_id = c.card_id AND n.month <= ?)
-        ORDER BY c.amount DESC`).bind(month),
-      db.prepare(`SELECT card_id, month, SUM(amount) total FROM card_charges
-        WHERE month <= ?1 AND month > strftime('%Y-%m', ?1 || '-01', '-6 months') GROUP BY card_id, month`).bind(month),
-    ]);
-    return json({
-      me: user.id, username: user.username, goal: goal.results[0] ? Number(goal.results[0].value) : null, month,
-      users: users.results, entries: entries.results, previous: previous.results[0].month, funds: funds.results, repeating: repeating.results,
-      cards: cards.results, charges: charges.results, statements: statements.results,
-    });
+    return json({ me: user.id, username: user.username, month, ...await readMonth(db, month) });
   }
 
   if (method === 'GET' && path === '/api/year') {
@@ -452,7 +478,7 @@ export default {
         const from = request.headers.get('origin');
         if (from && from !== origin) fail(403, 'מקור הבקשה לא מורשה');
         const raw = await request.text();
-        if (raw.length > (pathname === '/api/import' ? 1e6 : 10000)) fail(413, 'הבקשה גדולה מדי');
+        if (raw.length > ({ '/api/import': 1e6, '/api/chat': 2e5 }[pathname] ?? 10000)) fail(413, 'הבקשה גדולה מדי');
         try { body = raw ? JSON.parse(raw) : {}; } catch { fail(400, 'בקשה לא תקינה'); }
         if (body === null || typeof body !== 'object') fail(400, 'בקשה לא תקינה');
       }
@@ -460,7 +486,7 @@ export default {
       if (open) return open;
       const user = await currentUser(env.DB, request);
       if (!user) fail(401, 'צריך להתחבר');
-      return await privateRoutes(env.DB, request, pathname, body, user) ?? fail(404, 'לא נמצא');
+      return await privateRoutes(env, request, pathname, body, user) ?? fail(404, 'לא נמצא');
     } catch (error) {
       if (error instanceof HttpError) return json({ error: error.message }, error.status);
       console.error(error);
