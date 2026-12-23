@@ -169,12 +169,57 @@ async function privateRoutes(db, request, path, body, user) {
   if (method === 'GET' && path === '/api/state') {
     const month = new URL(request.url).searchParams.get('month') ?? '';
     if (!MONTH.test(month)) fail(400, 'חודש לא תקין');
-    const [users, entries, previous] = await db.batch([
+    const [users, entries, previous, goal] = await db.batch([
       db.prepare('SELECT id, name FROM users ORDER BY id'),
       db.prepare(`SELECT ${COLUMNS} FROM entries WHERE month = ? ORDER BY position, id`).bind(month),
       db.prepare('SELECT MAX(month) month FROM entries WHERE month < ?').bind(month),
+      db.prepare("SELECT value FROM settings WHERE key = 'goal'"),
     ]);
-    return json({ me: user.id, month, users: users.results, entries: entries.results, previous: previous.results[0].month });
+    return json({
+      me: user.id, username: user.username, goal: goal.results[0] ? Number(goal.results[0].value) : null, month,
+      users: users.results, entries: entries.results, previous: previous.results[0].month,
+    });
+  }
+
+  if (method === 'GET' && path === '/api/year') {
+    const year = new URL(request.url).searchParams.get('year') ?? '';
+    if (!/^20\d\d$/.test(year)) fail(400, 'שנה לא תקינה');
+    const { results } = await db.prepare(`SELECT month,
+        SUM(CASE WHEN kind = 'income' THEN COALESCE(actual, planned, 0) ELSE 0 END) income,
+        SUM(CASE WHEN kind = 'income' THEN 0 ELSE COALESCE(actual, planned, 0) END) expenses,
+        SUM(actual IS NULL AND planned > 0) open
+      FROM entries WHERE month BETWEEN ?1 || '-01' AND ?1 || '-12' GROUP BY month ORDER BY month`).bind(year).all();
+    return json({ me: user.id, name: user.name, year, months: results });
+  }
+
+  if (method === 'GET' && path === '/api/export') {
+    const { results } = await db.prepare(`SELECT ${COLUMNS} FROM entries ORDER BY month, kind, position, id`).all();
+    return json({ entries: results });
+  }
+
+  // The savings goal belongs to the household, so both people see the same one.
+  if (method === 'POST' && path === '/api/goal') {
+    const { goal } = body;
+    if (goal === null) {
+      await db.prepare("DELETE FROM settings WHERE key = 'goal'").run();
+    } else {
+      if (!(Number.isInteger(goal) && goal > 0 && goal <= MAX_AMOUNT)) fail(400, 'סכום לא תקין');
+      await db.prepare("INSERT INTO settings (key, value) VALUES ('goal', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1")
+        .bind(String(goal)).run();
+    }
+    return json({ goal });
+  }
+
+  if (method === 'POST' && path === '/api/profile') {
+    const name = text(body.name, 40);
+    if (!name) fail(400, 'חסר שם');
+    await db.prepare('UPDATE users SET name = ? WHERE id = ?').bind(name, user.id).run();
+    return json({ name });
+  }
+
+  if (method === 'POST' && path === '/api/logout-others') {
+    await db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?').bind(user.id, user.token_hash).run();
+    return json({ ok: true });
   }
 
   if (method === 'POST' && path === '/api/logout') {

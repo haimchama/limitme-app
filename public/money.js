@@ -35,13 +35,25 @@ export function totals(entries) {
   const by = Object.fromEntries(['income', 'fixed', 'variable'].map((k) => [k, group(entries.filter((e) => e.kind === k))]));
   const balance = (field) => by.income[field] - by.fixed[field] - by.variable[field];
   const paid = new Map();
+  const methods = new Map();
   for (const e of entries) {
-    if (e.kind !== 'income' && e.actual) paid.set(e.payer_id, (paid.get(e.payer_id) ?? 0) + e.actual);
+    if (e.kind === 'income' || !e.actual) continue;
+    paid.set(e.payer_id, (paid.get(e.payer_id) ?? 0) + e.actual);
+    methods.set(e.method, (methods.get(e.method) ?? 0) + e.actual);
   }
   return {
     ...by,
     balance: { planned: balance('planned'), actual: balance('actual'), expected: balance('expected') },
     open: by.income.open + by.fixed.open + by.variable.open,
     paid,
+    methods,
   };
 }
+
+// Excel runs cells that start with these characters as formulas.
+const csvCell = (value) => {
+  const text = String(value ?? '');
+  const safe = /^[=+\-@\t\r]/.test(text) && !/^-?\d+(\.\d+)?$/.test(text) ? `'${text}` : text;
+  return `"${safe.replace(/"/g, '""')}"`;
+};
+export const toCsv = (rows) => `\ufeff${rows.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`;

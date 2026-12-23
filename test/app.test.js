@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { getPlatformProxy } from 'wrangler';
 import worker from '../src/worker.js';
-import { parseAmount, difference, totals } from '../public/money.js';
+import { parseAmount, difference, totals, toCsv } from '../public/money.js';
 
 const CODE = 'TEST-CODE';
 const sha = (s) => createHash('sha256').update(s).digest('hex');
@@ -48,6 +48,7 @@ test('totals: difference sign, and expected falls back to the plan', () => {
   assert.deepEqual(t.balance, { planned: 200, actual: 600, expected: 300 });
   assert.equal(t.open, 1);
   assert.equal(t.paid.get(1), 600);
+  assert.equal(toCsv([['=1+1', 'a"b', '-5.00']]), '\ufeff"\'=1+1","a""b","-5.00"\r\n');
 });
 
 test('the whole flow for two people', async () => {
@@ -83,6 +84,29 @@ test('the whole flow for two people', async () => {
   assert.equal(copied.previous, '2026-11');
 
   assert.equal((await post('entries', { month: '2026-11', kind: 'fixed' }, one, { headers: { origin: 'http://evil' } })).status, 403);
+
+  assert.equal((await call('year?year=2026')).status, 401);
+  assert.equal((await call('export')).status, 401);
+  await post('entries', { month: '2026-11', kind: 'income', planned: 90000 }, one);
+  assert.deepEqual((await call('year?year=2026', { session: two })).data.months, [{ month: '2026-11', income: 90000, expenses: 71000, open: 1 }]);
+  assert.equal((await call('export', { session: one })).data.entries.length, 3);
+
+  assert.equal(copied.goal, null);
+  assert.equal((await post('goal', { goal: -5 }, one)).status, 400);
+  await post('goal', { goal: 1000 }, one);
+  await post('goal', { goal: 2000 }, two);
+  assert.equal((await call('state?month=2026-11', { session: one })).data.goal, 2000);
+  await post('goal', { goal: null }, one);
+  await post('profile', { name: 'חדש' }, one);
+  const after = (await call('state?month=2026-11', { session: two })).data;
+  assert.equal(after.goal, null);
+  assert.deepEqual(after.users.map((u) => u.name), ['חדש', 'ב']);
+  assert.equal(after.username, 'two');
+
+  const extra = (await post('login', { username: 'one', key: K1 })).session;
+  await post('logout-others', {}, one);
+  assert.equal((await call('state?month=2026-11', { session: extra })).status, 401);
+  assert.equal((await call('state?month=2026-11', { session: two })).status, 200);
 
   // Changing or resetting a password ends that person's other sessions only.
   assert.equal((await post('password', { oldKey: K3, key: K3 }, two)).status, 403);
